@@ -5,6 +5,7 @@ from browser_core import (
     History,
     InvalidURLError,
     Navigation,
+    Nest,
     Span,
     decode_body,
     is_same_page_link,
@@ -265,3 +266,163 @@ def test_decode_body_uses_meta():
         html = meta + "日本"
         assert decode_body(html.encode("cp932")) == html
     assert decode_body('<meta charset="utf-16">日本'.encode()).endswith("日本")
+
+
+# 本文の抽出
+
+
+def main_texts(html: str) -> list[str] | None:
+    main = parse_html(html, BASE).main
+    return None if main is None else [block.text for block in main.blocks]
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<article>記事</article><div role=main>役割</div><main>主</main>外", ["主"]),
+        ("<article>記事</article><div role=main>役割</div>外", ["役割"]),
+        ("外<article>一<article>内</article></article><article>二</article>", ["一", "内", "二"]),
+        ("<aside><article>関連</article></aside><article>記事</article>", ["記事"]),
+        ("<body><nav>メニュー</nav><p>本文</p><footer>下</footer></body>", ["本文"]),
+        ("<main></main><article>記事</article>", ["記事"]),  # 空のmainは飛ばす
+        ("<nav>メニューだけ</nav>", None),
+        ("", None),
+    ],
+)
+def test_main_content_priority(html, expected):
+    assert main_texts(html) == expected
+
+
+def test_non_content_is_removed_but_header_headings_stay():
+    html = (
+        "<main><nav>N</nav><header><p>日付</p><div><h1>題名</h1></div><nav><h2>目次</h2></nav></header>"
+        "<p>本文</p><section><header><h2>節</h2>著者</header>文</section>"
+        "<aside><h2>広告</h2></aside><footer>F</footer></main>"
+    )
+    page = parse_html(html, BASE)
+    assert [b.text for b in page.main.blocks] == ["題名", "本文", "節", "文"]
+    assert {"N", "日付", "目次", "広告", "F"} <= {b.text for b in page.blocks}
+
+
+def test_links_are_renumbered_in_each_view():
+    page = parse_html('<nav><a href="/m">M</a></nav><main><a href="/x">X</a></main>', BASE)
+    assert [b.text for b in page.blocks] == ["[1]M", "[2]X"]
+    assert [b.text for b in page.main.blocks] == ["[1]X"]
+    assert page.main.links == ("https://example.com/x",)
+
+
+def test_anchors():
+    html = (
+        '<nav id="menu">M</nav><main><p>一<p id="二">二<a name="old"></a><h2><span id="s">三</span></h2>'
+        '<table><tr id="row"><td>a<td>b</table><div id="end"></div></main>'
+    )
+    page = parse_html(html, BASE)
+    assert dict(page.main.anchors) == {"二": 1, "old": 1, "s": 2, "row": 3, "end": 3}
+    assert page.main.find_anchor("%E4%BA%8C") == 1
+    assert page.main.find_anchor("menu") is None
+    assert page.find_anchor("menu") == 0
+    assert page.find_anchor("top") == 0
+
+
+# 文章の構造
+
+
+def test_heading_levels():
+    page = parse_html("".join(f"<h{n}>x</h{n}>" for n in range(1, 7)), BASE)
+    assert [b.level for b in page.blocks] == [1, 2, 3, 4, 5, 6]
+
+
+def test_nested_lists_and_quotes():
+    html = (
+        "<ul><li>a<ol start=3><li>b<li value=7>c<li>d</ol><li><p>e<p>f</ul>"
+        "<blockquote>q<ul><li>g</ul></blockquote>後"
+    )
+    L, Q = Nest.LIST, Nest.QUOTE
+    item, text = BlockKind.LIST_ITEM, BlockKind.TEXT
+    assert [(b.text, b.kind, b.number, b.nest) for b in parse_html(html, BASE).blocks] == [
+        ("a", item, None, (L,)),
+        ("b", item, 3, (L, L)),
+        ("c", item, 7, (L, L)),
+        ("d", item, 8, (L, L)),
+        ("e", item, None, (L,)),
+        ("f", text, None, (L,)),
+        ("q", text, None, (Q,)),
+        ("g", item, None, (Q, L)),
+        ("後", text, None, ()),
+    ]
+
+
+def test_pre_with_markup_stays_one_block():
+    html = "<pre><div>a  <b>b</b></div><div>  c</div>\n\n<a href=/x>d</a></pre>"
+    [block] = parse_html(html, BASE).blocks
+    assert block.text == "a  b\n  c\n\n\n[1]d"
+
+
+def test_misnested_tags_keep_structure():
+    # 装飾の</b>で、中のdivやmainまで閉じない
+    assert main_texts("<main><b><div>一</b>二</div>三</main>外") == ["一二", "三"]
+    assert texts("<a href=/x><h2>題</a></h2>文") == ["[1]題", "文"]
+
+
+# 表
+
+
+def table_of(html: str):
+    [block] = [b for b in parse_html(html, BASE).blocks if b.table]
+    return block.table
+
+
+def test_table_cells_and_header():
+    table = table_of(
+        "<table><thead><tr><th>名<th>値<tbody><tr><td><p>a</p><p>b</p><td><a href=/x>c</a><br>d</table>"
+    )
+    assert table.header_rows == 1
+    assert [[c.text for c in row] for row in table.rows] == [["名", "値"], ["a b", "[1]c d"]]
+
+
+def test_table_spans():
+    table = table_of(
+        "<table><tr><td rowspan=2>a<td colspan=2>b<tr><td>c<td>d<tr><td>e<td>f<td>g</table>"
+    )
+    assert table.header_rows == 0
+    assert [[(c.column, c.text, c.colspan, c.repeated) for c in row] for row in table.rows] == [
+        [(0, "a", 1, False), (1, "b", 2, False)],
+        [(0, "a", 1, True), (1, "c", 1, False), (2, "d", 1, False)],
+        [(0, "e", 1, False), (1, "f", 1, False), (2, "g", 1, False)],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<table role=presentation><tr><td>a<td>b</table>", ["a", "b"]),
+        ("<table><tr><td>a<tr><td>b</table>", ["a", "b"]),
+        ("<table><tr><td>1<td><pre>x\n  y</pre></table>", ["1", "x\n  y"]),
+    ],
+)
+def test_layout_table_becomes_text(html, expected):
+    page = parse_html(html, BASE)
+    assert [b.text for b in page.blocks] == expected
+    assert all(b.table is None for b in page.blocks)
+
+
+def test_nested_table_keeps_only_inner_data_table():
+    page = parse_html("<table><tr><td>左<td><table><tr><th>k<th>v<tr><td>1<td>2</table></table>", BASE)
+    assert [b.kind for b in page.blocks] == [BlockKind.TEXT, BlockKind.TABLE]
+    assert page.blocks[1].text == "k v\n1 2"
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<div>" * 50_000 + "x" + "</div>" * 50_000,
+        "<ul><li>" * 5_000 + "x",
+        "<table><tr><td>" * 5_000 + "x",
+        "<table>" + "<tr><td rowspan=99999 colspan=99999>x" * 2_000,
+        "<table><tr><td>a<td rowspan=0>b<td colspan=-1>c<tr><td>d</table>x",
+        "<pre>" + "<span>x</span>\n" * 50_000,
+        "<tr><td>x</td></tr></table>",
+    ],
+)
+def test_extreme_html_finishes(html):
+    assert "x" in "".join(block.text for block in parse_html(html, BASE).blocks)
