@@ -11,7 +11,15 @@ from rich.cells import cell_len
 from textual.widgets import Input, Static
 
 from browser_core import Navigation, parse_html
-from mini_browser import FetchError, MiniBrowser, PageView, fetch_page, render_page, wrap_line
+from mini_browser import (
+    FetchError,
+    MiniBrowser,
+    PageView,
+    fetch_page,
+    layout_page,
+    render_page,
+    wrap_line,
+)
 
 # --- 通信: 127.0.0.1に立てたサーバーだけに接続する ---------------------------
 
@@ -97,6 +105,11 @@ def test_fetch_uses_final_url_after_redirect(server):
     page = fetch_page(server + "/redirect")
     assert page.url == server + "/dir/final"
     assert page.links == (server + "/dir/next",)
+
+
+def test_fetch_keeps_fragment(server):
+    assert fetch_page(server + "/text#a").url == server + "/text#a"
+    assert fetch_page(server + "/redirect#a").url == server + "/dir/final#a"
 
 
 @pytest.mark.parametrize(
@@ -186,7 +199,133 @@ def test_wrap_line_always_fits_and_keeps_text():
 
 def test_render_does_not_interpret_markup():
     page = parse_html("<h1>[red]x[/red]</h1><ul><li>a<li>b</ul>", "https://a.example/")
-    assert render_page(page, 40).plain == "[red]x[/red]\n\n• a\n• b"
+    lines = render_page(page, 40).plain.split("\n")
+    assert [line.rstrip() for line in lines] == ["# [red]x[/red]", "", "・a", "・b"]
+
+
+def rendered(html, width):
+    return render_page(parse_html(html, "https://a.example/"), width).plain.split("\n")
+
+
+def test_headings_differ_without_color():
+    html = "".join(f"<h{n}>見</h{n}>" for n in range(1, 7))
+    page = parse_html(html, "https://a.example/")
+    content = render_page(page, 40)
+    lines = content.plain.split("\n")[::2]
+    assert [line.rstrip() for line in lines] == ["#" * n + " 見" for n in range(1, 7)]
+    assert all(cell_len(line) == 40 for line in lines)  # 背景色の帯は、行の端まで続く
+
+
+async def test_heading_backgrounds():
+    colors = {"# 一": "#ff9800", "## 二": "#2e7d32", "### 三": "#1565c0"}
+    html = "<h1>一 <a href=/x>リンク</a></h1><h2>二</h2><h3><a href=/x>三</a></h3>"
+    app = MiniBrowser(fetcher=lambda url: parse_html(html, url))
+    async with app.run_test(size=(40, 20)) as pilot:
+        await visit(pilot, A)
+        strips = app.screen._compositor.render_strips()
+        for text, color in colors.items():
+            level, name = text.split()
+            [strip] = [s for s in strips if s.text.strip().startswith(level + " ")]
+            segment = next(s for s in strip if name in s.text)
+            assert segment.style.bgcolor.triplet.hex == color
+            # 見出しの中のリンクも、見出しと同じ文字色にする
+            texts = {s.style.color.triplet.hex for s in strip if s.text.strip(" #") and s.style.bold}
+            assert texts == {"#000000" if level == "#" else "#ffffff"}
+            # 文字の後ろの余白にも、同じ背景色が付く
+            assert sum(s.cell_length for s in strip if s.style.bgcolor.triplet.hex == color) > 30
+
+
+def test_render_lists():
+    html = "<ul><li>あいうえおか<ol><li>b<li>c</ol><li>d</ul>"
+    assert rendered(html, 10) == ["・あいうえ", "  おか", "  1. b", "  2. c", "・d"]
+
+
+def test_render_quote_and_pre():
+    assert rendered("<blockquote><p>あいうえ<p>b</blockquote>c", 8) == [
+        "│ あいう", "│ え", "│", "│ b", "", "c",
+    ]  # fmt: skip
+    assert rendered("<pre>a   b\n\n  c</pre>", 4) == ["a   ", "b", "", "  c"]
+
+
+TABLE = (
+    "<table><tr><th>名前<th>値<tr><td rowspan=2>りんご<td><a href=/x>a</a>"
+    "<tr><td>bb<tr><td colspan=2>合計</table>"
+)
+
+
+def test_render_table_aligned_at_exact_width():
+    # 列の幅は「りんご」の6桁と「[1]a」の4桁、区切りの3桁
+    assert rendered(TABLE, 13) == [
+        "名前   │ 値  ",
+        "───────┼─────",
+        "りんご │ [1]a",
+        "       │ bb  ",
+        "合計         ",
+    ]
+
+
+def test_render_table_as_records_when_too_wide():
+    assert rendered(TABLE, 12) == [
+        "名前: りんご", "値: [1]a", "", "名前: りんご", "値: bb", "", "合計",
+    ]  # fmt: skip
+
+
+def test_wide_table_without_heading_becomes_prose():
+    html = (
+        "<table><tr><td rowspan=2>1.<td><a href=/x>あああああ</a><td>いいい"
+        "<tr><td colspan=2>うううううう</table>"
+    )
+    assert rendered(html, 12) == ["1. [1]あああ", "ああ いいい", "", "うううううう"]
+    # 幅に収まるときは、見出しがなくても列をそろえる
+    assert rendered("<table><tr><td>あ<td>い<tr><td>う<td>え</table>", 12) == ["あ │ い", "う │ え"]
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        (
+            "<table><caption>表題</caption><tr><td>あああああ<td>いいい</table>",
+            ["表題", "", "列1: あああ", "  ああ", "列2: いいい"],
+        ),
+        (
+            "<table><caption> </caption><tr><td>あああああ<td>いいい</table>",
+            ["あああああ", "いいい"],
+        ),
+        (
+            "<table><thead><tr><td>甲<td>乙<tbody><tr><td>ああああ<td>いいい</table>",
+            ["甲: あああ", "  あ", "乙: いいい"],
+        ),
+    ],
+)
+def test_wide_table_heading_decides_format(html, expected):
+    assert rendered(html, 11) == expected
+
+
+def test_records_use_row_header_as_name():
+    html = "<table><tr><th colspan=2>情報<tr><th>開発者<td><a href=/x>財団</a><tr><th>年<td>1991</table>"
+    assert rendered(html, 13) == ["情報", "", "開発者: [1]財", "  団", "", "年: 1991"]
+
+
+def test_records_title_row_before_column_names():
+    html = "<table><tr><th colspan=2>一覧<tr><th>名前<th>値<tr><td>りんご<td>赤い</table>"
+    assert rendered(html, 12) == ["一覧", "", "名前: りんご", "値: 赤い"]
+
+
+def test_every_line_fits_in_width():
+    html = (
+        "<h3>見出しがとても長い場合</h3><ul><li>項目<ul><li>入れ子の長い項目</ul></ul>"
+        "<blockquote>引用の長い文章です</blockquote><pre>pre  の中の長い行です</pre>"
+        "<table><tr><th>名前<th>説明<tr><td>とても長いセル<td>これも長い説明</table>"
+    )
+    for width in range(14, 60):
+        assert all(cell_len(line) <= width for line in rendered(html, width))
+
+
+def test_block_start_lines():
+    page = parse_html("<h1>あいうえお</h1><p>b</p><ul><li>c<li>d</ul>", "https://a.example/")
+    content, starts = layout_page(page, 8)
+    lines = content.plain.split("\n")
+    assert [lines[n].rstrip() for n in starts] == ["# あいう", "b", "・c", "・d"]
 
 
 # --- 画面: 通信の代わりに、辞書から返す --------------------------------------
@@ -404,3 +543,93 @@ async def test_start_url(web):
     async with app.run_test() as pilot:
         await wait_until(pilot, lambda: app.page is not None)
         assert app.page.url == A
+
+
+# --- 本文だけの表示と、ページ内の移動 ----------------------------------------
+
+LONG = "https://site.example/long"
+SITE[LONG] = (
+    '<title>長い記事</title><nav id="menu"><a href="c">C</a></nav><main><h1>題名</h1>'
+    '<p><a href="b">B</a> <a href="#sec">節へ</a> <a href="#menu">メニューへ</a></p>'
+    + "<p>行</p>" * 50
+    + '<h2 id="sec">節</h2>'
+    + "<p>続き</p>" * 50
+    + "</main>"
+)
+NAV_ONLY = "https://site.example/nav"
+SITE[NAV_ONLY] = "<nav>メニューだけ</nav>"
+
+
+def mode(app):
+    return str(app.query_one("#mode", Static).content)
+
+
+def top_line(app):
+    y = round(app.query_one("#body").scroll_y)
+    return app.query_one(PageView).content.plain.split("\n")[y].rstrip()
+
+
+async def test_toggle_view_renumbers_links(app, web):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, LONG)
+        assert "本文のみ" in mode(app)
+        assert top_line(app) == "# 題名"
+        assert any("本文のみ" in line for line in screen_lines(app))
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert "ページ全体" in mode(app)
+        assert top_line(app) == "[1]C"
+        assert "リンク4件" in status(app)
+
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert "本文のみ" in mode(app)
+        assert web.requests == [LONG]
+        assert app.history.urls == (LONG,)
+        await enter(pilot, "1")  # 本文では1番がB、全体では1番がC
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_number_and_click_follow_full_view(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, LONG)
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        await pilot.click(PageView, offset=(3, 0))
+        await wait_until(pilot, lambda: app.page.url == C)
+        assert "本文のみ" in mode(app)  # 新しいページは、本文だけから始まる
+
+
+async def test_page_without_main_content(app):
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert "ページがありません" in status(app)
+        await visit(pilot, NAV_ONLY)
+        assert "ページ全体" in mode(app)
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert "ページ全体" in mode(app)
+        assert "本文が見つからない" in status(app)
+
+
+async def test_same_page_link_scrolls(app, web):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, LONG)
+        await enter(pilot, "2")
+        await wait_until(pilot, lambda: top_line(app) == "## 節")
+        assert "本文のみ" in mode(app)
+        # 本文の外が移動先なら、ページ全体に切り替える
+        await enter(pilot, "3")
+        await wait_until(pilot, lambda: top_line(app) == "[1]C")
+        assert "ページ全体" in mode(app)
+        assert web.requests == [LONG]
+        assert app.history.urls == (LONG,)
+
+
+async def test_open_url_with_fragment(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        SITE[LONG + "#sec"] = SITE[LONG]
+        await visit(pilot, LONG + "#sec")
+        await wait_until(pilot, lambda: top_line(app) == "## 節")
