@@ -1,3 +1,4 @@
+import io
 import ssl
 import threading
 import time
@@ -7,14 +8,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import truststore
+from PIL import Image as PILImage
 from rich.cells import cell_len
 from textual.widgets import Input, Static
 
 from browser_core import Navigation, parse_html
 from mini_browser import (
     FetchError,
+    ImagePlace,
+    ImageSupport,
     MiniBrowser,
     PageView,
+    decode_image,
+    detect_image_support,
+    fetch_image,
     fetch_page,
     layout_page,
     render_page,
@@ -22,6 +29,12 @@ from mini_browser import (
 )
 
 # --- 通信: 127.0.0.1に立てたサーバーだけに接続する ---------------------------
+
+
+def image_bytes(size, mode="RGB", color="red", format="PNG", **options):
+    buffer = io.BytesIO()
+    PILImage.new(mode, size, color).save(buffer, format, **options)
+    return buffer.getvalue()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -49,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(b"<p>x</p>", None)
             case "/png":
                 self.reply(b"x", "image/png")
+            case "/real.png":
+                self.reply(image_bytes((64, 48)), "image/png")
             case "/gzip":
                 self.reply(b"x", Content_Encoding="gzip")
             case "/redirect":
@@ -356,7 +371,7 @@ def test_many_links_in_one_block_do_not_freeze(html):
 
 def test_block_start_lines():
     page = parse_html("<h1>あいうえお</h1><p>b</p><ul><li>c<li>d</ul>", "https://a.example/")
-    content, starts = layout_page(page, 8)
+    content, starts, _ = layout_page(page, 8)
     lines = content.plain.split("\n")
     assert [lines[n].rstrip() for n in starts] == ["# あいう", "b", "・c", "・d"]
 
@@ -666,3 +681,173 @@ async def test_open_url_with_fragment(app):
         SITE[LONG + "#sec"] = SITE[LONG]
         await visit(pilot, LONG + "#sec")
         await wait_until(pilot, lambda: top_line(app) == "## 節")
+
+
+# --- 画像 --------------------------------------------------------------------
+
+
+def test_fetch_image(server):
+    assert fetch_image(server + "/real.png").size == (64, 48)
+    with pytest.raises(FetchError, match="読み取れません"):
+        fetch_image(server + "/png")
+    with pytest.raises(FetchError, match="text/html"):
+        fetch_image(server + "/sjis")
+
+
+def test_decode_image(monkeypatch):
+    assert decode_image(image_bytes((3000, 1500))).size == (1200, 600)
+    # 透明な部分は、白い背景に重ねる
+    assert decode_image(image_bytes((40, 40), "RGBA", (0, 0, 0, 0))).getpixel((5, 5)) == (255,) * 3
+    # 写真の向きの情報に従う
+    exif = PILImage.Exif()
+    exif[0x0112] = 6
+    assert decode_image(image_bytes((80, 40), format="JPEG", exif=exif)).size == (40, 80)
+    with pytest.raises(FetchError, match="小さすぎ"):
+        decode_image(image_bytes((100, 1)))
+    with pytest.raises(FetchError, match="読み取れません"):
+        decode_image(image_bytes((100, 100))[:60])
+    with pytest.raises(FetchError, match="読み取れません"):
+        decode_image(image_bytes((40, 40), format="BMP"))
+    monkeypatch.setattr("mini_browser.MAX_IMAGE_PIXELS", 1000)
+    with pytest.raises(FetchError, match="大きすぎ"):
+        decode_image(image_bytes((40, 40)))
+
+
+def test_fit_keeps_aspect_ratio():
+    support = ImageSupport(Static, 10, 20)
+    assert support.fit((400, 200), 80) == (40, 10)
+    assert support.fit((400, 200), 20) == (20, 5)  # 幅に合わせて縮める
+    assert support.fit((400, 4000), 80) == (4, 20)  # 高さの上限に合わせて縮める
+    assert support.fit((4000, 32), 10) == (10, 1)
+
+
+def test_layout_reserves_rows_below_block():
+    html = '<blockquote><p>a<img src="/i.png">b</p></blockquote><p>c</p>'
+    page = parse_html(html, "https://a.example/")
+    content, starts, places = layout_page(page, 20, lambda url, width: (width, 2))
+    assert content.plain.split("\n") == ["│ a[画像]b", "│", "│", "", "c"]
+    assert starts == [0, 4]
+    assert places == [ImagePlace("https://a.example/i.png", 2, 1, 18, 2)]
+
+
+def test_no_image_support_without_terminal(monkeypatch):
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert detect_image_support() is None
+
+
+PICTURES = "https://site.example/pictures"
+SITE[PICTURES] = (
+    '<main><p><img src="1.png" alt="一"></p>' + "<p>行</p>" * 30 + '<p id="mark">目印</p>'
+    '<p><img src="none.png" alt="無"></p><p><img src="2.png" alt="二"></p>'
+    + "<p>行</p>" * 30 + '</main><footer><img src="3.png"></footer>'
+)
+
+
+class FakeImages:
+    """画像の代わりに、大きさの決まった単色の画像を返す。"""
+
+    def __init__(self):
+        self.requests = []
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def __call__(self, url):
+        self.gate.wait(5)
+        self.requests.append(url.rsplit("/", 1)[1])
+        if "none" in url:
+            raise FetchError("HTTP 404")
+        return PILImage.new("RGB", (100, 100), "red")
+
+
+@pytest.fixture
+def images():
+    fake = FakeImages()
+    yield fake
+    fake.gate.set()
+
+
+@pytest.fixture
+def image_app(web, images):
+    from textual_image.widget import HalfcellImage
+
+    support = ImageSupport(HalfcellImage, 10, 20)
+    return MiniBrowser(fetcher=web, image_support=support, image_fetcher=images)
+
+
+def image_regions(app):
+    """表示中の画像の、本文の中での場所。"""
+    origin = app.query_one(PageView).region.offset
+    return [tuple(widget.region.translate(-origin)) for widget in app.query(".image")]
+
+
+async def test_images_are_placed_over_reserved_rows(image_app, images):
+    async with image_app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, PICTURES)
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 2)
+        lines = image_app.query_one(PageView).content.plain.split("\n")
+        second = lines.index("[画像: 二]") + 1
+        assert image_regions(image_app) == [(0, 1, 10, 5), (0, second, 10, 5)]
+        assert lines[1:7] == [""] * 6  # 画像の5行と、段落の間の空行
+        assert "[画像: 無]" in lines
+        assert sorted(images.requests) == ["1.png", "2.png", "none.png"]  # 本文の外は取得しない
+
+        await pilot.press("ctrl+t")  # ページ全体では、足りない画像だけを取得する
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 3)
+        assert sorted(images.requests) == ["1.png", "2.png", "3.png", "none.png"]
+
+        await visit(pilot, B)
+        assert len(image_app.query(".image")) == 0
+
+
+async def test_images_follow_width(image_app):
+    async with image_app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, PICTURES)
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 2)
+        before = list(image_app.query(".image"))
+        await pilot.resize_terminal(10, 20)
+        await wait_until(pilot, lambda: image_regions(image_app)[0][2] < 10)
+        assert list(image_app.query(".image")) == before  # 部品は使い回す
+        width = image_app.query_one(PageView).size.width
+        assert image_regions(image_app)[0] == (0, 2, width, round(width / 2))
+
+
+async def test_images_do_not_move_reading_position(image_app, images):
+    SITE[PICTURES + "#mark"] = SITE[PICTURES]
+    images.gate.clear()
+    async with image_app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, PICTURES + "#mark")
+        await wait_until(pilot, lambda: top_line(image_app) == "目印")
+        await pilot.press("down")
+        await pilot.press("down")
+        await pilot.pause()
+        assert top_line(image_app) == "[画像: 無]"
+        images.gate.set()
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 2)
+        await pilot.pause()
+        assert top_line(image_app) == "[画像: 無]"
+
+
+async def test_late_images_of_old_page_are_ignored(image_app, images):
+    images.gate.clear()
+    async with image_app.run_test() as pilot:
+        await visit(pilot, PICTURES)
+        await visit(pilot, B)
+        images.gate.set()
+        await pilot.pause(0.3)
+        assert len(image_app.query(".image")) == 0
+
+
+async def test_number_of_images_is_limited(image_app, images, monkeypatch):
+    monkeypatch.setattr("mini_browser.MAX_IMAGES", 2)
+    async with image_app.run_test() as pilot:
+        await visit(pilot, PICTURES)
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 1)
+        assert sorted(images.requests) == ["1.png", "none.png"]
+
+
+async def test_images_are_not_fetched_without_support(web, images):
+    app = MiniBrowser(fetcher=web, image_fetcher=images)
+    async with app.run_test() as pilot:
+        await visit(pilot, PICTURES)
+        await pilot.pause(0.2)
+        assert images.requests == []

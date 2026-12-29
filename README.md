@@ -38,6 +38,16 @@ uv run mini_browser.py https://www.python.org/   # 開くページを指定す�
   見出し(`th`や`caption`)のない表なら、セルの中身を順に普通の文章として表示します。
 - `#見出し`へのリンクは、取得し直さずにその位置へ移動します。移動先が本文の外にあれば、ページ全体の表示に切り替えます。
 
+### 画像
+
+kittyの画像表示の方式(Unicodeプレースホルダー)かSixelに対応したターミナルでは、
+`[画像: 説明]`の下に画像を表示します。対応しているかは、起動時に自動で調べます。
+対応していないターミナルでは、これまでどおり文字だけを表示し、画像は取得しません。
+
+- 表示するのはPNG、JPEG、GIF(最初のコマだけ)、WebPです。SVGなどは文字だけになります。
+- 1ページで取得するのは50枚までです。5MBか2500万画素を超える画像と、縦か横が32ピクセル未満の画像は表示しません。
+- 画面の幅と、20行の高さに収まるように縮めます。表の中の画像は、表の下にまとめて表示します。
+
 ## 制限
 
 - 開けるのはhttpとhttpsの、HTMLとプレーンテキストだけです(5MBまで)。
@@ -51,6 +61,6 @@ uv run pytest
 ```
 
 - `browser_core.py`: HTMLの解析、URLの解決、履歴。画面と通信には依存しません。
-- `mini_browser.py`: 画面(Textual)と通信(urllib.request)。
+- `mini_browser.py`: 画面(Textual)、通信(urllib.request)、画像(Pillowと[textual-image](https://github.com/lnqs/textual-image))。
 
 テストは外部のサイトに接続しません。
