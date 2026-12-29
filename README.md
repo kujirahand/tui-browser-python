@@ -21,6 +21,7 @@ uv run ktb.py --install
 これで、どのフォルダからでも`ktb`や`ktb https://www.python.org/`で起動できます。
 `uv tool install`を使って、専用の環境にプログラムの写しを入れます。
 
+- 別の`ktb`コマンドがPATHにあれば、その場所を示して中止します。
 - PATHが通っていない場合は、表示される案内に従ってください。
 - ソースコードを更新したら、同じコマンドをもう一度実行すると反映されます。
 - 取り除くときは`uv tool uninstall tui-browser-python`を実行します。

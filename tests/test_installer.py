@@ -27,9 +27,38 @@ def test_install_runs_uv(uv, monkeypatch, tmp_path):
     message = install_command()
     assert str(tmp_path) in message
     assert "update-shell" not in message
-    assert uv[0][:3] == ["/path/to/uv", "tool", "install"]
-    assert uv[0][-1] == str(installer.PROJECT_DIR)
-    assert "--force" not in uv[0]  # 別のktbコマンドを上書きしない
+    install = uv[-1]
+    assert install[:3] == ["/path/to/uv", "tool", "install"]
+    assert install[-1] == str(installer.PROJECT_DIR)
+    assert "--force" not in install  # 別のktbコマンドを上書きしない
+
+
+def add_command(directory):
+    directory.mkdir(exist_ok=True)
+    path = directory / ("ktb.exe" if os.name == "nt" else "ktb")
+    path.write_text("")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("other_first", [True, False])
+def test_install_stops_when_other_command_is_on_path(uv, monkeypatch, tmp_path, other_first):
+    other = add_command(tmp_path / "other")
+    dirs = [str(other.parent), str(tmp_path)]
+    monkeypatch.setenv("PATH", os.pathsep.join(dirs if other_first else dirs[::-1]))
+    with pytest.raises(InstallError) as error:
+        install_command()
+    assert str(other.resolve()) in str(error.value)
+    assert not any("install" in command for command in uv)
+
+
+def test_reinstall_and_development_command_are_allowed(uv, monkeypatch, tmp_path):
+    add_command(tmp_path)  # 前にインストールしたktb
+    development = add_command(tmp_path / "venv").parent
+    monkeypatch.setattr(sys, "executable", str(development / "python"))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(development), str(tmp_path)]))
+    assert "インストールしました" in install_command()
+    assert "install" in uv[-1]
 
 
 def test_install_explains_missing_path(uv, monkeypatch):
