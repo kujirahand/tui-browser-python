@@ -445,3 +445,47 @@ def test_unclosed_markup_finishes_quickly(piece):
     start = time.perf_counter()
     parse_html(html, BASE)
     assert time.perf_counter() - start < 5
+
+
+# 画像
+
+
+def test_images_keep_url_and_link():
+    html = '<p>前<a href="/x"><img src="a.png" alt="家">後</a><img src="a.png"><img alt="" src="b.png"></p>'
+    [block] = parse_html(html, BASE).blocks
+    a = "https://example.com/dir/a.png"
+    assert block.spans == (
+        Span("前"),
+        Span("[1][画像: 家]", 1, a),
+        Span("後", 1),
+        Span("[画像]", None, a),
+    )
+    assert block.images == (a, a)
+
+
+def test_repeated_images_are_all_kept():
+    html = '<p><img src="/a"><img src="/b"><img src="/a"><img src="/a"></p>'
+    [block] = parse_html(html, BASE).blocks
+    assert [url[-1] for url in block.images] == ["a", "b", "a", "a"]
+
+
+@pytest.mark.parametrize(
+    ("attrs", "expected"),
+    [
+        ('src="data:image/gif;base64,R0" data-src="/real.png"', ("https://example.com/real.png",)),
+        ('src="data:image/gif;base64,R0"', ()),
+        ('src="file:///etc/passwd"', ()),
+        ('src=""', ()),
+        ("", ()),
+    ],
+)
+def test_image_url(attrs, expected):
+    [block] = parse_html(f"<img {attrs}>", BASE).blocks
+    assert block.text == "[画像]"
+    assert block.images == expected
+
+
+def test_images_in_table():
+    html = '<table><tr><td rowspan=2><img src="/a.png"><td>x<tr><td><img src="/b.png"></table>'
+    [block] = parse_html(html, BASE).blocks
+    assert block.images == ("https://example.com/a.png", "https://example.com/b.png")

@@ -213,10 +213,14 @@ class Nest(Enum):
 
 @dataclass(frozen=True)
 class Span:
-    """同じ性質の文字の並び。linkはリンクの番号(1から)。"""
+    """同じ性質の文字の並び。linkはリンクの番号(1から)。
+
+    imageは、文字が画像の代わりであるときの、その画像のURL。
+    """
 
     text: str
     link: int | None = None
+    image: str | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +281,17 @@ class Block:
         if self.table is not None:
             return "\n".join(" ".join(cell.text for cell in row) for row in self.table.rows)
         return "".join(span.text for span in self.spans)
+
+    @property
+    def images(self) -> tuple[str, ...]:
+        """含まれる画像のURL。現れる順に、同じ画像も現れた回数だけ返す。"""
+        spans = list(self.spans)
+        if self.table is not None:
+            for row in self.table.rows:
+                for cell in row:
+                    if not cell.repeated:
+                        spans += cell.spans
+        return tuple(span.image for span in spans if span.image is not None)
 
 
 @dataclass(frozen=True)
@@ -384,8 +399,8 @@ _NON_CONTENT_TAGS = frozenset({"nav", "header", "footer", "aside"})
 _CELL_BOUNDARY = _CELL_TAGS | {"caption", "table"}
 
 _USED_ATTRS = frozenset({
-    "alt", "aria-label", "colspan", "href", "id", "name", "role", "rowspan",
-    "start", "title", "value",
+    "alt", "aria-label", "colspan", "data-src", "href", "id", "name", "role",
+    "rowspan", "src", "start", "title", "value",
 })  # fmt: skip
 # 入れ子の上限。壊れたHTMLや悪意のあるHTMLで、再帰が深くなりすぎるのを防ぐ
 _MAX_DEPTH = 200
@@ -655,6 +670,7 @@ class _PageBuilder:
         self._link_target: str | None = None
         self._link_label = ""
         self._link_number: int | None = None
+        self._image: str | None = None  # 画像の代わりの文字を追加している間の、画像のURL
 
     def visit_region(self, node: _Node) -> None:
         """表示する範囲の根をたどる。根が除外対象のタグでも、中身を使う。"""
@@ -708,7 +724,7 @@ class _PageBuilder:
         elif tag == "br":
             self._append(" " if self._in_cell else "\n")
         elif tag == "img":
-            self._add_image(node.attrs.get("alt"))
+            self._add_image(node.attrs)
         elif tag in _HEADING_TAGS:
             outer, self._level = self._level, int(tag[1])
             self._visit_children(node)
@@ -892,14 +908,25 @@ class _PageBuilder:
         self._link_target = None
         self._link_number = None
 
-    def _add_image(self, alt: str | None) -> None:
+    def _add_image(self, attrs: dict[str, str]) -> None:
+        alt = attrs.get("alt")
         description = _clean(alt or "").strip()
-        if description:
-            self._add_text(f"[画像: {description}]")
-        elif alt is None or self._link_target is not None:
-            # alt=""は飾りの画像なので表示しない。ただしリンクの中では、
-            # リンクそのものが見えなくなるため表示する
-            self._add_text("[画像]")
+        # alt=""は飾りの画像なので表示しない。ただしリンクの中では、
+        # リンクそのものが見えなくなるため表示する
+        if description or alt is None or self._link_target is not None:
+            self._image = self._image_url(attrs)
+            self._add_text(f"[画像: {description}]" if description else "[画像]")
+            self._image = None
+
+    def _image_url(self, attrs: dict[str, str]) -> str | None:
+        # 遅延読み込みでは、srcは仮の画像(data:)で、本物はdata-srcにあることが多い
+        for name in ("src", "data-src"):
+            if attrs.get(name, "").strip():
+                try:
+                    return resolve_link(self._base_url, attrs[name])
+                except InvalidURLError:
+                    pass
+        return None
 
     def _add_text(self, data: str) -> None:
         if self._pre_depth and not self._in_cell:
@@ -924,7 +951,7 @@ class _PageBuilder:
 
     def _append(self, text: str) -> None:
         if text:
-            self._spans.append(Span(text, self._link_number))
+            self._spans.append(Span(text, self._link_number, self._image))
 
     # ブロックの確定
 
@@ -985,21 +1012,24 @@ def _clean(text: str) -> str:
 
 
 def _trim(spans: list[Span], chars: str) -> list[Span]:
-    """同じリンクの続きをまとめ、両端のcharsを取り除く。"""
-    spans = [
-        Span("".join(span.text for span in group), link)
-        for link, group in groupby(spans, key=lambda span: span.link)
-    ]
+    """同じリンクの続きをまとめ、両端のcharsを取り除く。画像は1つずつ残す。"""
+    merged: list[Span] = []
+    for (link, is_image), group in groupby(spans, key=lambda s: (s.link, s.image is not None)):
+        if is_image:
+            merged += group
+        else:
+            merged.append(Span("".join(span.text for span in group), link))
+    spans = merged
     while spans:
         text = spans[0].text.lstrip(chars)
         if text:
-            spans[0] = Span(text, spans[0].link)
+            spans[0] = replace(spans[0], text=text)
             break
         spans.pop(0)
     while spans:
         text = spans[-1].text.rstrip(chars)
         if text:
-            spans[-1] = Span(text, spans[-1].link)
+            spans[-1] = replace(spans[-1], text=text)
             break
         spans.pop()
     return spans

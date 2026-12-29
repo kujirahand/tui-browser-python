@@ -1,19 +1,27 @@
-"""ターミナルの中で動く小さなWebブラウザ: 画面(Textual)と通信(urllib.request)。"""
+"""ターミナルの中で動く小さなWebブラウザ: 画面(Textual)、通信(urllib.request)、画像。"""
 
 from __future__ import annotations
 
+import io
+import os
 import ssl
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from bisect import bisect_right
+from collections import Counter, deque
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
+from email.message import Message as Headers
 from http.client import HTTPException
 from itertools import takewhile
 from urllib.parse import urldefrag
 
 import truststore
+from PIL import Image as PILImage
+from PIL import ImageOps
 from rich.cells import cell_len
 from rich.style import Style as RichStyle
 from textual.app import App, ComposeResult
@@ -25,6 +33,7 @@ from textual.content import Span as StyleSpan
 from textual.events import Resize
 from textual.message import Message
 from textual.style import Style
+from textual.widget import Widget
 from textual.widgets import Footer, Input, Static
 
 from browser_core import (
@@ -54,6 +63,12 @@ MAX_BODY_BYTES = 5 * 1024 * 1024
 USER_AGENT = "tui-browser-python/0.1"
 _HTML_TYPES = ("text/html", "application/xhtml+xml")
 _CHUNK_BYTES = 64 * 1024
+# 「image/jpg」は誤りだが、送ってくるサーバーがある
+_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/jpg")
+_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+MAX_IMAGE_PIXELS = 25_000_000  # 小さなファイルでも、展開すると巨大な画像がある
+MIN_IMAGE_SIDE = 32  # これより小さい画像は、アイコンや計測用とみなす
+_STORED_IMAGE_SIDE = 1200  # メモリを節約するため、この大きさまで縮めて持つ
 
 
 class FetchError(Exception):
@@ -75,13 +90,70 @@ def fetch_page(
     url: str, *, timeout: float = TIMEOUT_SECONDS, max_bytes: int = MAX_BODY_BYTES
 ) -> Page:
     """ページを取得して解析する。失敗したらFetchErrorを送出する。"""
+    response = _download(
+        url,
+        accept="text/html,application/xhtml+xml,text/plain;q=0.8",
+        content_types=(*_HTML_TYPES, "text/plain"),
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+    text = decode_body(response.body, response.headers.get_content_charset())
+    if response.content_type == "text/plain":
+        return parse_plain_text(text, response.url)
+    return parse_html(text, response.url)
+
+
+def fetch_image(
+    url: str, *, timeout: float = TIMEOUT_SECONDS, max_bytes: int = MAX_BODY_BYTES
+) -> PILImage.Image:
+    """画像を取得して、表示用に整える。表示できなければFetchErrorを送出する。"""
+    response = _download(
+        url,
+        accept="image/png,image/jpeg,image/webp,image/gif;q=0.8",
+        content_types=_IMAGE_TYPES,
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+    return decode_image(response.body)
+
+
+def decode_image(body: bytes) -> PILImage.Image:
+    """画像を復号し、縮小して、透明な部分を白で塗る。"""
+    try:
+        with PILImage.open(io.BytesIO(body), formats=_IMAGE_FORMATS) as source:
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise FetchError("画像が大きすぎます")
+            if min(source.size) < MIN_IMAGE_SIDE:
+                raise FetchError("画像が小さすぎます")
+            source.draft("RGB", (_STORED_IMAGE_SIDE, _STORED_IMAGE_SIDE))
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+    except FetchError:
+        raise
+    except Exception as error:  # 壊れた画像では、Pillowがさまざまな例外を送出する
+        raise FetchError(f"画像を読み取れません: {error}") from error
+    image.thumbnail((_STORED_IMAGE_SIDE, _STORED_IMAGE_SIDE))
+    # Webの画像は白い背景を想定していることが多く、暗い端末では見えなくなる
+    result = PILImage.new("RGB", image.size, "white")
+    result.paste(image, mask=image.getchannel("A"))
+    return result
+
+
+@dataclass(frozen=True)
+class _Response:
+    body: bytes
+    url: str  # リダイレクト後のURL
+    content_type: str
+    headers: Headers
+
+
+def _download(
+    url: str, *, accept: str, content_types: Collection[str], timeout: float, max_bytes: int
+) -> _Response:
+    """URLの中身を取得する。失敗したらFetchErrorを送出する。"""
     try:
         request = urllib.request.Request(
             normalize_url(url),
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8",
-            },
+            headers={"User-Agent": USER_AGENT, "Accept": accept},
         )
         # 証明書はOSの証明書ストアで検証する。Pythonが既定で参照する証明書ファイルは、
         # 環境によって(uvで入れたmacOSのPythonなど)ルート証明書が足りない
@@ -94,7 +166,7 @@ def fetch_page(
             headers = response.headers
             # Content-Typeがないと、get_content_type()はtext/plainを返す
             content_type = headers.get_content_type() if "Content-Type" in headers else "text/html"
-            if content_type not in (*_HTML_TYPES, "text/plain"):
+            if content_type not in content_types:
                 raise FetchError(f"表示できない種類のデータです: {content_type}")
             encoding = headers.get("Content-Encoding", "identity").strip().lower()
             if encoding not in ("", "identity"):
@@ -105,7 +177,7 @@ def fetch_page(
             fragment = urldefrag(url).fragment
             if fragment and not urldefrag(final_url).fragment:
                 final_url = normalize_url(f"{final_url}#{fragment}")
-            charset = headers.get_content_charset()
+            return _Response(body, final_url, content_type, headers)
     except urllib.error.HTTPError as error:
         error.close()
         raise FetchError(f"HTTP {error.code} {error.reason}".rstrip()) from error
@@ -123,11 +195,6 @@ def fetch_page(
     except (OSError, HTTPException) as error:
         raise FetchError(f"通信に失敗しました: {error or type(error).__name__}") from error
 
-    text = decode_body(body, charset)
-    if content_type == "text/plain":
-        return parse_plain_text(text, final_url)
-    return parse_html(text, final_url)
-
 
 def _read_body(response, deadline: float, max_bytes: int) -> bytes:
     """本文を読む。少しずつ送り続けるサーバーも、期限で打ち切る。"""
@@ -135,7 +202,7 @@ def _read_body(response, deadline: float, max_bytes: int) -> bytes:
     while chunk := response.read1(_CHUNK_BYTES):
         body += chunk
         if len(body) > max_bytes:
-            raise FetchError(f"ページが大きすぎます(上限{max_bytes:,}バイト)")
+            raise FetchError(f"データが大きすぎます(上限{max_bytes:,}バイト)")
         if time.monotonic() > deadline:
             raise TimeoutError
     expected = response.headers.get("Content-Length", "")
@@ -409,10 +476,31 @@ def _render_records(table: Table, width: int) -> list[Content]:
     return lines
 
 
-def layout_page(page: Page, width: int) -> tuple[Content, list[int]]:
-    """ページ全体の表示内容と、各ブロックが始まる行の番号を返す。"""
+# 画像のURLと使える幅(桁)から、表示する大きさ(桁, 行)を返す。表示しない画像ならNone
+ImageSizer = Callable[[str, int], tuple[int, int] | None]
+
+
+@dataclass(frozen=True)
+class ImagePlace:
+    """画像を重ねて表示する場所。単位は桁と行。"""
+
+    url: str
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def layout_page(
+    page: Page, width: int, image_size: ImageSizer = lambda url, width: None
+) -> tuple[Content, list[int], list[ImagePlace]]:
+    """ページ全体の表示内容と、各ブロックが始まる行の番号と、画像の場所を返す。
+
+    画像の場所は、画像を含むブロックのすぐ下に、空の行として確保する。
+    """
     lines: list[Content] = []
     starts: list[int] = []
+    places: list[ImagePlace] = []
     previous: Block | None = None
     for block in page.blocks:
         # 続いた箇条書きの間だけは空行を入れない
@@ -423,27 +511,94 @@ def layout_page(page: Page, width: int) -> tuple[Content, list[int]]:
             lines.append(Content(_nest_prefix(shared, width).rstrip()))
         starts.append(len(lines))
         lines += render_block(block, width)
+        prefix = _nest_prefix(block.nest, width)
+        x = cell_len(prefix)
+        for url in block.images:
+            if size := image_size(url, max(width - x, 1)):
+                places.append(ImagePlace(url, x, len(lines), *size))
+                lines += [Content(prefix.rstrip())] * size[1]
         previous = block
     if not lines:
-        return Content("(表示できる本文がありません)"), []
-    return Content("\n").join(lines), starts
+        return Content("(表示できる本文がありません)"), [], []
+    return Content("\n").join(lines), starts, places
 
 
 def render_page(page: Page, width: int) -> Content:
     return layout_page(page, width)[0]
 
 
-class PageView(Static):
-    """ページの本文。幅が変わると折り返し直す。"""
+# --- 画像 -------------------------------------------------------------------
 
-    def __init__(self) -> None:
+MAX_IMAGES = 50  # 1ページで取得する画像の数
+_IMAGE_THREADS = 4
+_MAX_IMAGE_COLUMNS = 200  # kittyの方式で表せるのは297桁まで
+_MAX_IMAGE_ROWS = 20
+
+
+@dataclass(frozen=True)
+class ImageSupport:
+    """端末に画像を表示する方法。"""
+
+    widget: type[Widget]  # textual-imageの、画像を表示する部品
+    cell_width: int  # 1文字分の大きさ(ピクセル)
+    cell_height: int
+
+    def fit(self, size: tuple[int, int], max_columns: int) -> tuple[int, int]:
+        """画像の大きさ(ピクセル)から、縦横比を保って収まる(桁, 行)を求める。"""
+        width, height = size
+        max_columns = min(max_columns, _MAX_IMAGE_COLUMNS)
+        scale = min(
+            1, max_columns * self.cell_width / width, _MAX_IMAGE_ROWS * self.cell_height / height
+        )
+        return (
+            max(round(width * scale / self.cell_width), 1),
+            max(round(height * scale / self.cell_height), 1),
+        )
+
+
+def detect_image_support() -> ImageSupport | None:
+    """端末が画像の表示(kittyの方式かSixel)に対応しているかを調べる。
+
+    端末に問い合わせて返事を標準入力から読むので、Textualが動き出す前に呼ぶこと。
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    # 大きさが未設定(0)の端末では、textual-imageが0で割って失敗する
+    try:
+        if 0 in os.get_terminal_size(sys.stdout.fileno()):
+            return None
+    except OSError:
+        return None
+    # 問い合わせはimportしたときに行われるため、ここでimportする
+    from textual_image import renderable
+    from textual_image._terminal import get_cell_size
+    from textual_image.widget import Image
+
+    # 未対応の端末用の、文字で描いた粗い画像は使わない
+    if renderable.Image not in (renderable.TGPImage, renderable.SixelImage):
+        return None
+    return ImageSupport(Image, *get_cell_size())
+
+
+class PageView(Static):
+    """ページの本文。幅が変わると折り返し直す。
+
+    画像は、本文の中に空けた行の上に、別の部品として重ねる。
+    """
+
+    def __init__(self, image_support: ImageSupport | None = None) -> None:
         super().__init__(id="page")
         self._page: Page | None = None
         self._wrapped_width = 0
         self._block_lines: list[int] = []
+        self._image_support = image_support
+        self._images: Mapping[str, PILImage.Image] = {}
+        # (URL, そのURLの何番目か) -> 表示中の部品
+        self._image_widgets: dict[tuple[str, int], Widget] = {}
 
-    def show(self, page: Page) -> None:
+    def show(self, page: Page, images: Mapping[str, PILImage.Image]) -> None:
         self._page = page
+        self._images = images
         self._redraw()
 
     @property
@@ -456,6 +611,11 @@ class PageView(Static):
         """ブロックが始まる行の番号。"""
         return self._block_lines[block_index]
 
+    def block_at(self, line: int) -> int | None:
+        """その行を含むブロックの番号。最初のブロックより前ならNone。"""
+        index = bisect_right(self._block_lines, line) - 1
+        return index if index >= 0 else None
+
     def on_resize(self, event: Resize) -> None:
         if event.size.width != self._wrapped_width:
             self._redraw()
@@ -463,13 +623,50 @@ class PageView(Static):
     def _redraw(self) -> None:
         if self._page is not None:
             self._wrapped_width = self.size.width
-            content, self._block_lines = layout_page(self._page, self._wrapped_width)
+            content, self._block_lines, places = layout_page(
+                self._page, self._wrapped_width, self._image_size
+            )
             self.update(content)
+            self._place_images(places)
+
+    def _image_size(self, url: str, width: int) -> tuple[int, int] | None:
+        image = self._images.get(url)
+        if image is None or self._image_support is None:
+            return None
+        return self._image_support.fit(image.size, width)
+
+    def _place_images(self, places: list[ImagePlace]) -> None:
+        """画像の部品を場所に合わせる。送り直しを避けるため、同じ画像の部品は使い回す。"""
+        old, self._image_widgets = self._image_widgets, {}
+        added = []
+        counts: Counter[str] = Counter()
+        for place in places:
+            key = (place.url, counts[place.url])
+            counts[place.url] += 1
+            image = self._images[place.url]
+            widget = old.pop(key, None)
+            if widget is not None and widget.image is not image:  # 再読込した
+                old[key] = widget
+                widget = None
+            if widget is None:
+                widget = self._image_support.widget(image, classes="image")
+                added.append(widget)
+            widget.styles.width = place.width
+            widget.styles.height = place.height
+            widget.styles.offset = (place.x, place.y)
+            self._image_widgets[key] = widget
+        for widget in old.values():
+            widget.image = None  # 端末が覚えている画像も消す
+            widget.remove()
+        if added:
+            self.parent.mount(*added)
 
 
 # --- 画面 -------------------------------------------------------------------
 
 Fetcher = Callable[[str], Page]
+ImageFetcher = Callable[[str], PILImage.Image]
+_IMAGE_REDRAW_SECONDS = 0.1  # 続けて届いた画像を、まとめて表示する間隔
 
 
 class MiniBrowser(App[None]):
@@ -479,6 +676,7 @@ class MiniBrowser(App[None]):
     CSS = """
     #body { height: 1fr; padding: 0 1; scrollbar-gutter: stable; }
     #page { height: auto; }
+    .image { position: absolute; }
     #bar { height: 1; background: $panel; }
     #mode { width: auto; text-style: bold; }
     #status { width: 1fr; height: 1; padding: 0 1; }
@@ -507,7 +705,22 @@ class MiniBrowser(App[None]):
             self.request_id = request_id
             self.result = result  # 成功ならPage、失敗ならエラーの説明
 
-    def __init__(self, start_url: str | None = None, fetcher: Fetcher = fetch_page) -> None:
+    class ImageFetched(Message):
+        """別スレッドで、画像の取得が終わった。"""
+
+        def __init__(self, page: Page, url: str, image: PILImage.Image) -> None:
+            super().__init__()
+            self.page = page
+            self.url = url
+            self.image = image
+
+    def __init__(
+        self,
+        start_url: str | None = None,
+        fetcher: Fetcher = fetch_page,
+        image_support: ImageSupport | None = None,
+        image_fetcher: ImageFetcher = fetch_image,
+    ) -> None:
         super().__init__()
         self.history = History()
         self.page: Page | None = None  # 開いているページの全体
@@ -517,12 +730,17 @@ class MiniBrowser(App[None]):
         self._request_id = 0
         self._navigation = Navigation.VISIT
         self._address_at_request = ""
+        self._image_support = image_support  # Noneなら、画像は取得も表示もしない
+        self._image_fetcher = image_fetcher
+        self._images: dict[str, PILImage.Image] = {}  # 開いているページの、取得した画像
+        self._requested_images: set[str] = set()
+        self._image_redraw_pending = False
 
     def compose(self) -> ComposeResult:
         yield Input(placeholder="URL、またはリンクの番号", id="address")
         # 本文はフォーカスを受け取らない。常に入力欄へ番号を打てるようにする
         with VerticalScroll(id="body", can_focus=False):
-            yield PageView()
+            yield PageView(self._image_support)
         with Horizontal(id="bar"):
             yield Static("", id="mode", markup=False)
             yield Static("URLを入力してEnterを押してください", id="status", markup=False)
@@ -636,6 +854,8 @@ class MiniBrowser(App[None]):
         page = message.result
         self.history.commit(self._navigation, page.url)
         self.page = page
+        self._images = {}
+        self._requested_images = set()
         self._show_view(page.main or page)
         self._go_to_fragment(urldefrag(page.url).fragment)
         address = self.query_one("#address", Input)
@@ -645,12 +865,66 @@ class MiniBrowser(App[None]):
             address.select_all()  # 続けて番号を打てば置き換わる
         self._show_summary()
 
+    # 画像の取得
+
+    def _load_images(self) -> None:
+        """表示している範囲の、まだ取得していない画像を取得する。"""
+        if self._image_support is None or self.page is None or self.view is None:
+            return
+        urls: deque[str] = deque()
+        for url in dict.fromkeys(url for block in self.view.blocks for url in block.images):
+            if len(self._requested_images) >= MAX_IMAGES:
+                break
+            if url not in self._requested_images:
+                self._requested_images.add(url)
+                urls.append(url)
+        for _ in range(min(len(urls), _IMAGE_THREADS)):
+            threading.Thread(target=self._fetch_images, args=(self.page, urls), daemon=True).start()
+
+    def _fetch_images(self, page: Page, urls: deque[str]) -> None:
+        """別スレッドで動く。別のページを開いたら、残りは取得しない。"""
+        while self.page is page:
+            try:
+                url = urls.popleft()
+            except IndexError:
+                return
+            try:
+                image = self._image_fetcher(url)
+            except Exception:  # 表示できない画像は、代わりの文字だけにする
+                continue
+            try:
+                self.post_message(self.ImageFetched(page, url, image))
+            except RuntimeError:
+                return  # アプリが先に終了した
+
+    def on_mini_browser_image_fetched(self, message: ImageFetched) -> None:
+        if message.page is not self.page:
+            return
+        self._images[message.url] = message.image
+        if not self._image_redraw_pending:
+            self._image_redraw_pending = True
+            self.set_timer(_IMAGE_REDRAW_SECONDS, self._show_images)
+
+    def _show_images(self) -> None:
+        """届いた画像を加える。上に画像が増えても、読んでいる位置を保つ。"""
+        self._image_redraw_pending = False
+        if self.view is None:
+            return
+        page_view = self.query_one(PageView)
+        top = round(self.query_one("#body", VerticalScroll).scroll_y)
+        block = page_view.block_at(top) if top > 0 else None
+        offset = top - page_view.line_of(block) if block is not None else 0
+        page_view.show(self.view, self._images)
+        if block is not None and page_view.line_of(block) + offset != top:
+            self.call_after_refresh(self._scroll_to_block, self.view, block, offset)
+
     # 表示
 
     def _show_view(self, view: Page) -> None:
         """表示する範囲を切り替え、先頭に移動する。"""
         self.view = view
-        self.query_one(PageView).show(view)
+        self.query_one(PageView).show(view, self._images)
+        self._load_images()
         self.query_one("#mode", Static).update(
             " [ページ全体]" if view is self.page else " [本文のみ]"
         )
@@ -670,9 +944,9 @@ class MiniBrowser(App[None]):
         self.call_after_refresh(self._scroll_to_block, self.view, index)
         return True
 
-    def _scroll_to_block(self, view: Page, index: int) -> None:
+    def _scroll_to_block(self, view: Page, index: int, offset: int = 0) -> None:
         if view is self.view:  # 待っている間に、表示が変わっていないとき
-            line = self.query_one(PageView).line_of(index)
+            line = self.query_one(PageView).line_of(index) + offset
             self.query_one("#body", VerticalScroll).scroll_to(y=line, animate=False)
 
     def _show_summary(self) -> None:
@@ -686,7 +960,8 @@ class MiniBrowser(App[None]):
 
 
 def main() -> None:
-    MiniBrowser(sys.argv[1] if len(sys.argv) > 1 else None).run()
+    start_url = sys.argv[1] if len(sys.argv) > 1 else None
+    MiniBrowser(start_url, image_support=detect_image_support()).run()
 
 
 if __name__ == "__main__":
