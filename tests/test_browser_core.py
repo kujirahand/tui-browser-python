@@ -460,7 +460,13 @@ def test_images_keep_url_and_link():
         Span("後", 1),
         Span("[画像]", None, a),
     )
-    assert block.images == (a,)
+    assert block.images == (a, a)
+
+
+def test_repeated_images_are_all_kept():
+    html = '<p><img src="/a"><img src="/b"><img src="/a"><img src="/a"></p>'
+    [block] = parse_html(html, BASE).blocks
+    assert [url[-1] for url in block.images] == ["a", "b", "a", "a"]
 
 
 @pytest.mark.parametrize(

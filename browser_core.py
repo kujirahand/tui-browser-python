@@ -284,14 +284,14 @@ class Block:
 
     @property
     def images(self) -> tuple[str, ...]:
-        """含まれる画像のURL。同じものは1度だけ、現れる順に返す。"""
+        """含まれる画像のURL。現れる順に、同じ画像も現れた回数だけ返す。"""
         spans = list(self.spans)
         if self.table is not None:
             for row in self.table.rows:
                 for cell in row:
                     if not cell.repeated:
                         spans += cell.spans
-        return tuple(dict.fromkeys(span.image for span in spans if span.image is not None))
+        return tuple(span.image for span in spans if span.image is not None)
 
 
 @dataclass(frozen=True)
@@ -1012,11 +1012,14 @@ def _clean(text: str) -> str:
 
 
 def _trim(spans: list[Span], chars: str) -> list[Span]:
-    """同じ性質の続きをまとめ、両端のcharsを取り除く。"""
-    spans = [
-        Span("".join(span.text for span in group), link, image)
-        for (link, image), group in groupby(spans, key=lambda span: (span.link, span.image))
-    ]
+    """同じリンクの続きをまとめ、両端のcharsを取り除く。画像は1つずつ残す。"""
+    merged: list[Span] = []
+    for (link, is_image), group in groupby(spans, key=lambda s: (s.link, s.image is not None)):
+        if is_image:
+            merged += group
+        else:
+            merged.append(Span("".join(span.text for span in group), link))
+    spans = merged
     while spans:
         text = spans[0].text.lstrip(chars)
         if text:

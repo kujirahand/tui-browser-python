@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import ssl
 import sys
 import threading
@@ -561,6 +562,12 @@ def detect_image_support() -> ImageSupport | None:
     端末に問い合わせて返事を標準入力から読むので、Textualが動き出す前に呼ぶこと。
     """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    # 大きさが未設定(0)の端末では、textual-imageが0で割って失敗する
+    try:
+        if 0 in os.get_terminal_size(sys.stdout.fileno()):
+            return None
+    except OSError:
         return None
     # 問い合わせはimportしたときに行われるため、ここでimportする
     from textual_image import renderable

@@ -1,5 +1,7 @@
 import io
+import os
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -735,6 +737,23 @@ def test_no_image_support_without_terminal(monkeypatch):
     assert detect_image_support() is None
 
 
+@pytest.mark.parametrize("size", [(0, 0), (80, 0), (0, 24)])
+def test_no_image_support_when_terminal_size_is_unset(monkeypatch, size):
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            return 1
+
+    monkeypatch.setattr("sys.stdin", Terminal())
+    monkeypatch.setattr("sys.stdout", Terminal())
+    monkeypatch.setattr("os.get_terminal_size", lambda fd: os.terminal_size(size))
+    # 大きさが0なら、端末に問い合わせるライブラリを読み込まない
+    monkeypatch.setitem(sys.modules, "textual_image", None)
+    assert detect_image_support() is None
+
+
 PICTURES = "https://site.example/pictures"
 SITE[PICTURES] = (
     '<main><p><img src="1.png" alt="一"></p>' + "<p>行</p>" * 30 + '<p id="mark">目印</p>'
@@ -851,3 +870,13 @@ async def test_images_are_not_fetched_without_support(web, images):
         await visit(pilot, PICTURES)
         await pilot.pause(0.2)
         assert images.requests == []
+
+
+async def test_same_image_is_shown_every_time(image_app, images):
+    url = "https://site.example/repeated"
+    SITE[url] = '<p><img src="1.png"><img src="2.png"><img src="1.png"><img src="1.png"></p>'
+    async with image_app.run_test(size=(60, 40)) as pilot:
+        await visit(pilot, url)
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 4)
+        assert sorted(y for _, y, _, _ in image_regions(image_app)) == [1, 6, 11, 16]
+        assert sorted(images.requests) == ["1.png", "2.png"]  # 取得は1度だけ
