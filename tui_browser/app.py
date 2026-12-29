@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import os
 import ssl
@@ -55,6 +56,7 @@ from tui_browser.browser_core import (
     remove_control_chars,
     url_from_input,
 )
+from tui_browser.installer import InstallError, install_command
 
 # --- 通信 -------------------------------------------------------------------
 
@@ -960,5 +962,18 @@ class MiniBrowser(App[None]):
 
 
 def main() -> None:
-    start_url = sys.argv[1] if len(sys.argv) > 1 else None
-    MiniBrowser(start_url, image_support=detect_image_support()).run()
+    parser = argparse.ArgumentParser(prog="ktb", description="ターミナルの中で動く小さなWebブラウザ")
+    parser.add_argument("url", nargs="?", help="最初に開くページのURL")
+    parser.add_argument(
+        "--install", action="store_true", help="ktbコマンドをPATHにインストールして終了する"
+    )
+    args = parser.parse_args()
+    if args.install:
+        if args.url is not None:
+            parser.error("--installとURLは同時に指定できません")
+        try:
+            print(install_command())
+        except InstallError as error:
+            sys.exit(str(error))
+        return
+    MiniBrowser(args.url, image_support=detect_image_support()).run()
