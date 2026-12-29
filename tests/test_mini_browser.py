@@ -216,7 +216,8 @@ def test_headings_differ_without_color():
     assert all(cell_len(line) == 40 for line in lines)  # 背景色の帯は、行の端まで続く
 
 
-async def test_heading_backgrounds():
+async def test_heading_backgrounds(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)  # 設定されていると、Textualが色を灰色にする
     colors = {"# 一": "#ff9800", "## 二": "#2e7d32", "### 三": "#1565c0"}
     html = "<h1>一 <a href=/x>リンク</a></h1><h2>二</h2><h3><a href=/x>三</a></h3>"
     app = MiniBrowser(fetcher=lambda url: parse_html(html, url))
