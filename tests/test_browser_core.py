@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from browser_core import (
+from tui_browser.browser_core import (
     BlockKind,
     History,
     InvalidURLError,

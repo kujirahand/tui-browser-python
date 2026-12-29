@@ -1,6 +1,6 @@
 # tui-browser-python
 
-ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
+`ktb`(kujirahand tui browser)は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
 Windows、macOS、Linuxで動くように作っています。
 
 ## 起動
@@ -8,8 +8,8 @@ Windows、macOS、Linuxで動くように作っています。
 [uv](https://docs.astral.sh/uv/)が必要です。
 
 ```sh
-uv run mini_browser.py
-uv run mini_browser.py https://www.python.org/   # 開くページを指定する場合
+uv run ktb.py
+uv run ktb.py https://www.python.org/   # 開くページを指定する場合
 ```
 
 ## 使い方
@@ -60,7 +60,8 @@ kittyの画像表示の方式(Unicodeプレースホルダー)かSixelに対応�
 uv run pytest
 ```
 
-- `browser_core.py`: HTMLの解析、URLの解決、履歴。画面と通信には依存しません。
-- `mini_browser.py`: 画面(Textual)、通信(urllib.request)、画像(Pillowと[textual-image](https://github.com/lnqs/textual-image))。
+- `ktb.py`: 起動用のファイル。
+- `tui_browser/browser_core.py`: HTMLの解析、URLの解決、履歴。画面と通信には依存しません。
+- `tui_browser/app.py`: 画面(Textual)、通信(urllib.request)、画像(Pillowと[textual-image](https://github.com/lnqs/textual-image))。
 
 テストは外部のサイトに接続しません。

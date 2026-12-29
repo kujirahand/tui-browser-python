@@ -36,7 +36,7 @@ from textual.style import Style
 from textual.widget import Widget
 from textual.widgets import Footer, Input, Static
 
-from browser_core import (
+from tui_browser.browser_core import (
     Block,
     BlockKind,
     History,
@@ -962,7 +962,3 @@ class MiniBrowser(App[None]):
 def main() -> None:
     start_url = sys.argv[1] if len(sys.argv) > 1 else None
     MiniBrowser(start_url, image_support=detect_image_support()).run()
-
-
-if __name__ == "__main__":
-    main()
