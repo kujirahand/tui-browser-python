@@ -14,8 +14,8 @@ from PIL import Image as PILImage
 from rich.cells import cell_len
 from textual.widgets import Input, Static
 
-from browser_core import Navigation, parse_html
-from mini_browser import (
+from tui_browser.browser_core import Navigation, parse_html
+from tui_browser.app import (
     FetchError,
     ImagePlace,
     ImageSupport,
@@ -711,7 +711,7 @@ def test_decode_image(monkeypatch):
         decode_image(image_bytes((100, 100))[:60])
     with pytest.raises(FetchError, match="読み取れません"):
         decode_image(image_bytes((40, 40), format="BMP"))
-    monkeypatch.setattr("mini_browser.MAX_IMAGE_PIXELS", 1000)
+    monkeypatch.setattr("tui_browser.app.MAX_IMAGE_PIXELS", 1000)
     with pytest.raises(FetchError, match="大きすぎ"):
         decode_image(image_bytes((40, 40)))
 
@@ -858,7 +858,7 @@ async def test_late_images_of_old_page_are_ignored(image_app, images):
 
 
 async def test_number_of_images_is_limited(image_app, images, monkeypatch):
-    monkeypatch.setattr("mini_browser.MAX_IMAGES", 2)
+    monkeypatch.setattr("tui_browser.app.MAX_IMAGES", 2)
     async with image_app.run_test() as pilot:
         await visit(pilot, PICTURES)
         await wait_until(pilot, lambda: len(image_app.query(".image")) == 1)
