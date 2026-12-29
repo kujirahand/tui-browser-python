@@ -12,6 +12,7 @@ import pytest
 import truststore
 from PIL import Image as PILImage
 from rich.cells import cell_len
+from textual.events import Key, Paste
 from textual.widgets import Input, Static
 
 from tui_browser.browser_core import Navigation, parse_html
@@ -430,6 +431,7 @@ async def wait_until(pilot, condition):
 
 
 async def enter(pilot, text):
+    await pilot.press("ctrl+l")
     pilot.app.query_one("#address", Input).value = text
     await pilot.press("enter")
 
@@ -457,7 +459,7 @@ async def test_open_url_and_styles(app):
 async def test_type_number_right_after_load(app):
     async with app.run_test() as pilot:
         await visit(pilot, A)
-        await pilot.press("1", "enter")  # URLが選択済みなので、番号で置き換わる
+        await pilot.press("1", "enter")  # 本文にフォーカスがあっても、番号を打てる
         await wait_until(pilot, lambda: app.page.url == B)
         assert app.history.urls == (A, B)
 
@@ -468,7 +470,7 @@ async def test_click_link(app):
         # 「前 [1]Bへ」は見出しと空行の次の行。前(2桁)と空白の後から
         await pilot.click(PageView, offset=(4, 2))
         await wait_until(pilot, lambda: app.page.url == B)
-        assert isinstance(app.focused, Input)
+        assert app.focused.id == "body"
 
 
 async def test_same_page_link_does_not_fetch(app, web):
@@ -587,6 +589,89 @@ async def test_scroll_and_rewrap(app):
         await pilot.resize_terminal(20, 20)
         await pilot.pause()
         assert "前 [1]Bへ [2]中" in app.query_one(PageView).content.plain.split("\n")
+
+
+async def test_vi_keys_scroll_body(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, C)
+        body = app.query_one("#body")
+        positions = []
+        for key in "jjklh":
+            await pilot.press(key)
+            await pilot.pause()
+            positions.append(body.scroll_y)
+        assert positions[:3] == [1, 2, 1]
+        assert positions[3] > 10
+        assert positions[4] < positions[3]
+        assert app.query_one("#address", Input).value == C
+
+
+async def test_vi_keys_are_typed_in_address(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await pilot.press(*"hjkl")  # 起動した直後は、入力欄にフォーカスがある
+        address = app.query_one("#address", Input)
+        assert address.value == "hjkl"
+        await visit(pilot, C)
+        await pilot.press("ctrl+l", *"hjkl")
+        assert address.value == "hjkl"
+        assert app.query_one("#body").scroll_y == 0
+        await pilot.press("escape", "j")
+        await pilot.pause()
+        assert address.value == "hjkl"
+        assert app.query_one("#body").scroll_y == 1
+
+
+async def test_type_long_number_from_body(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press("9", "8")
+        assert app.query_one("#address", Input).value == "98"
+        await pilot.press("escape", "x")
+        await pilot.pause()
+        assert app.query_one("#address", Input).value == "98"
+        assert "Ctrl+L" in status(app)
+
+
+async def test_fast_number_is_not_lost(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        body = app.query_one("#body")
+        for character in "987":  # フォーカスが移る前に、続けて届く
+            body.post_message(Key(character, character))
+        await pilot.pause()
+        assert app.query_one("#address", Input).value == "987"
+
+
+async def test_paste_url_from_body(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        app.query_one("#body").post_message(Paste(B + "\n"))
+        await pilot.pause()
+        assert app.query_one("#address", Input).value == B
+        await pilot.press("enter")
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_vi_keys_after_same_page_link(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, LONG)
+        await pilot.press("2", "enter")
+        await wait_until(pilot, lambda: top_line(app) == "## 節")
+        await pilot.press("k")
+        await pilot.pause()
+        assert top_line(app) != "## 節"
+        assert app.query_one("#body").scroll_y > 0
+
+
+async def test_focusing_address_while_loading_is_kept(app, web):
+    web.gates[A] = threading.Event()
+    async with app.run_test() as pilot:
+        await enter(pilot, A)
+        await pilot.press("ctrl+l")
+        web.gates[A].set()
+        await wait_until(pilot, lambda: app.page is not None)
+        await pilot.press(*"hj")
+        assert app.query_one("#address", Input).value == "hj"
 
 
 async def test_start_url(web):
