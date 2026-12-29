@@ -632,24 +632,47 @@ async def test_type_long_number_from_body(app):
         assert "Ctrl+L" in status(app)
 
 
-async def test_fast_number_is_not_lost(app):
-    async with app.run_test() as pilot:
-        await visit(pilot, A)
-        body = app.query_one("#body")
-        for character in "987":  # フォーカスが移る前に、続けて届く
-            body.post_message(Key(character, character))
-        await pilot.pause()
-        assert app.query_one("#address", Input).value == "987"
+def send_at_once(app, *events):
+    """端末からまとめて届いたように、処理を待たずに送る。"""
+    for event in events:
+        app.post_message(event)
 
 
-async def test_paste_url_from_body(app):
+def key(name):
+    return Key(name, {"enter": "\r", "escape": "\x1b"}.get(name, name))
+
+
+async def test_number_and_enter_at_once(app):
     async with app.run_test() as pilot:
         await visit(pilot, A)
-        app.query_one("#body").post_message(Paste(B + "\n"))
-        await pilot.pause()
-        assert app.query_one("#address", Input).value == B
-        await pilot.press("enter")
+        send_at_once(app, key("1"), key("enter"))
         await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_long_number_and_enter_at_once(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        send_at_once(app, *map(key, "9876"), key("enter"))
+        await wait_until(pilot, lambda: "リンクはありません" in status(app))
+        assert app.query_one("#address", Input).value == "9876"
+        assert web.requests == [A]
+
+
+async def test_paste_and_enter_at_once(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        send_at_once(app, Paste(B + "\n"), key("enter"))
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_escape_and_vi_key_at_once(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, C)
+        await pilot.press("ctrl+l")
+        send_at_once(app, key("escape"), key("j"))
+        await pilot.pause()
+        assert app.query_one("#address", Input).value == C
+        assert app.query_one("#body").scroll_y == 1
 
 
 async def test_vi_keys_after_same_page_link(app):

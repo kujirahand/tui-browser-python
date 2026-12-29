@@ -31,7 +31,7 @@ from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.content import Content
 from textual.content import Span as StyleSpan
-from textual.events import Key, Paste, Resize
+from textual.events import Event, Key, Paste, Resize
 from textual.message import Message
 from textual.style import Style
 from textual.widget import Widget
@@ -676,34 +676,7 @@ _VI_KEYS = {"j": "down", "k": "up", "h": "page_up", "l": "page_down"}
 
 
 class Body(VerticalScroll, inherit_bindings=False):
-    """本文の領域。フォーカスがある間は、文字のキーを入力欄に送らず操作に使う。
-
-    矢印キーなどはアプリの割り当てに任せるため、親クラスの割り当ては引き継がない。
-    """
-
-    class KeyTyped(Message):
-        """本文にフォーカスがあるときに、文字のキーが押された。"""
-
-        def __init__(self, character: str) -> None:
-            super().__init__()
-            self.character = character
-
-    class Pasted(Message):
-        """本文にフォーカスがあるときに、文字列が貼り付けられた。"""
-
-        def __init__(self, text: str) -> None:
-            super().__init__()
-            self.text = text
-
-    def on_paste(self, event: Paste) -> None:
-        event.stop()
-        if event.text.strip():
-            self.post_message(self.Pasted(event.text.strip().splitlines()[0]))
-
-    def on_key(self, event: Key) -> None:
-        if event.is_printable:
-            event.stop()
-            self.post_message(self.KeyTyped(event.character))
+    """本文の領域。矢印キーなどはアプリの割り当てに任せ、親クラスの割り当ては引き継がない。"""
 
 
 class MiniBrowser(App[None]):
@@ -728,7 +701,7 @@ class MiniBrowser(App[None]):
         Binding("ctrl+t", "toggle_view", "本文/全体", priority=True),
         Binding("ctrl+l", "focus_address", "入力欄", priority=True),
         Binding("ctrl+q", "quit", "終了", priority=True),
-        Binding("escape", "focus_body", show=False),
+        Binding("escape", "focus_body", show=False, priority=True),
         Binding("up", "scroll_body('up')", show=False),
         Binding("down", "scroll_body('down')", show=False),
         Binding("pageup", "scroll_body('page_up')", show=False),
@@ -776,8 +749,7 @@ class MiniBrowser(App[None]):
         self._image_redraw_pending = False
 
     def compose(self) -> ComposeResult:
-        # 本文で打った番号が、フォーカスの移動で選択されて消えないようにする
-        yield Input(placeholder="URL、またはリンクの番号", id="address", select_on_focus=False)
+        yield Input(placeholder="URL、またはリンクの番号", id="address")
         # 最初のページを開くまで、本文はフォーカスを受け取らない
         with Body(id="body", can_focus=False):
             yield PageView(self._image_support)
@@ -794,6 +766,37 @@ class MiniBrowser(App[None]):
             self._open_input(self._start_url)
 
     # 操作
+
+    async def on_event(self, event: Event) -> None:
+        # 本文が受け取ってから入力欄に移ると、その間に届いたEnterなどが本文に送られてしまう。
+        # そのため、フォーカスのある部品に送られる前に、ここで移す
+        if (
+            isinstance(event, (Key, Paste))
+            and not event.is_forwarded
+            and isinstance(self.focused, Body)
+            and self._handle_body_input(event)
+        ):
+            return
+        await super().on_event(event)
+
+    def _handle_body_input(self, event: Key | Paste) -> bool:
+        """本文にフォーカスがあるときの入力。ここで処理が済めばTrue。
+
+        番号と貼り付けは、内容をすべて選択した入力欄に送り、置き換えさせる。
+        """
+        if isinstance(event, Paste):
+            self.action_focus_address()
+            return False
+        if not event.is_printable:
+            return False
+        if event.character in _VI_KEYS:
+            self.action_scroll_body(_VI_KEYS[event.character])
+        elif event.character.isdecimal():
+            self.action_focus_address()
+            return False
+        else:
+            self._show_status("URLを入力するには、Ctrl+Lを押してください")
+        return True
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         number = link_number_from_input(event.value)
@@ -838,34 +841,12 @@ class MiniBrowser(App[None]):
     def action_focus_address(self) -> None:
         self._address_focused_while_loading = True
         address = self.query_one("#address", Input)
-        # address.focus()と違い、すぐに移るので、続けて打った文字を取りこぼさない
+        # address.focus()と違ってすぐに移るので、続けて届いたキーも入力欄に送られる
         self.screen.set_focus(address)
         address.select_all()
 
     def action_focus_body(self) -> None:
-        self.query_one(Body).focus()
-
-    def on_body_key_typed(self, message: Body.KeyTyped) -> None:
-        character = message.character
-        address = self.query_one("#address", Input)
-        if self.focused is address:  # 届くまでの間に、入力欄へ移っていた
-            address.replace(character, *address.selection)
-        elif character in _VI_KEYS:
-            self.action_scroll_body(_VI_KEYS[character])
-        elif character.isdecimal():  # リンクの番号を打ち始めた
-            self._start_input(character)
-        else:
-            self._show_status("URLを入力するには、Ctrl+Lを押してください")
-
-    def on_body_pasted(self, message: Body.Pasted) -> None:
-        self._start_input(message.text)
-
-    def _start_input(self, text: str) -> None:
-        """入力欄に移り、内容をtextに置き換える。"""
-        self.action_focus_address()
-        address = self.query_one("#address", Input)
-        address.value = text
-        address.cursor_position = len(text)
+        self.screen.set_focus(self.query_one(Body))
 
     def action_scroll_body(self, direction: str) -> None:
         body = self.query_one("#body", VerticalScroll)
