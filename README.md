@@ -3,6 +3,8 @@
 `ktb`(kujirahand tui browser)は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
 Windows、macOS、Linuxで動くように作っています。
 
+> 書籍掲載時のバージョンは、[こちら](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1)から確認できます。
+
 ## 起動
 
 [uv](https://docs.astral.sh/uv/)が必要です。
