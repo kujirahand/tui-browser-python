@@ -321,6 +321,26 @@ def test_every_line_fits_in_width():
         assert all(cell_len(line) <= width for line in rendered(html, width))
 
 
+def test_wrap_keeps_link_ranges():
+    html = '<p>ab <a href="x">cdefgh ij</a> kl<br><a href="y">mn</a></p>'
+    content = render_page(parse_html(html, "https://a.example/"), 6)
+    links = [(content.plain[s.start : s.end], s.style.meta["@click"]) for s in content.spans]
+    assert content.plain.split("\n") == ["ab", "[1]cde", "fgh ij", "kl", "[2]mn"]
+    assert links == [
+        ("[1]cde", "app.open_link(1)"),
+        ("fgh ij", "app.open_link(1)"),
+        ("[2]mn", "app.open_link(2)"),
+    ]
+
+
+@pytest.mark.parametrize("html", ["<pre>" + '<a href="x">a</a> b\n' * 20_000, '<a href="x">a</a><br>' * 20_000])
+def test_many_links_in_one_block_do_not_freeze(html):
+    page = parse_html(html, "https://a.example/")
+    start = time.perf_counter()
+    layout_page(page, 80)
+    assert time.perf_counter() - start < 5  # 行ごとに全リンクを調べると、数十秒かかる
+
+
 def test_block_start_lines():
     page = parse_html("<h1>あいうえお</h1><p>b</p><ul><li>c<li>d</ul>", "https://a.example/")
     content, starts = layout_page(page, 8)

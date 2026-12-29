@@ -392,6 +392,8 @@ _MAX_DEPTH = 200
 _MAX_COLSPAN = 50
 _MAX_SPAN_COLUMN = 200
 _MAX_ROWSPAN = 65534
+# 1つの表の中で、rowspanの続きとして複製するセルの上限
+_MAX_REPEATED_CELLS = 50_000
 
 # nbspなどを残すため、\sではなくHTMLの定義する空白だけをまとめる
 _HTML_SPACES = re.compile(r"[ \t\n\r\f]+")
@@ -799,9 +801,13 @@ class _PageBuilder:
 
         rows: list[tuple[Cell, ...]] = []
         header_rows = 0
+        repeated_cells = 0
         carried: dict[int, tuple[int, Cell]] = {}  # 列 -> (残りの行数, rowspanのセル)
         for group, row_node in _rows(table):
             self._add_anchor(row_node)
+            repeated_cells += len(carried)
+            if repeated_cells > _MAX_REPEATED_CELLS:
+                carried = {}  # 異常な表なので、列をそろえるのをあきらめる
             row, next_carried = [], {}
             for column, (remaining, cell) in carried.items():
                 row.append(replace(cell, repeated=True))

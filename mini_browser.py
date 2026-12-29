@@ -21,6 +21,7 @@ from textual.binding import Binding
 from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.content import Content
+from textual.content import Span as StyleSpan
 from textual.events import Resize
 from textual.message import Message
 from textual.style import Style
@@ -239,10 +240,30 @@ def render_spans(spans: tuple[Span, ...], base: Style = Style()) -> Content:
 
 
 def _wrap(content: Content, width: int, wrapper=wrap_line) -> list[Content]:
+    """contentを折り返す。装飾の範囲は、重ならずに前から順に並んでいること。
+
+    Contentの切り出しは毎回すべての装飾を調べるため、行とリンクの多いページで
+    画面が固まる。ここでは装飾を前から順に1度だけたどる。
+    """
+    text = content.plain
+    spans = content.spans
+    first = 0  # まだ終わっていない最初の装飾
     lines = []
     offset = 0
-    for line in content.plain.split("\n"):
-        lines += [content[offset + start : offset + end] for start, end in wrapper(line, width)]
+    for line in text.split("\n"):
+        for start, end in wrapper(line, width):
+            start, end = offset + start, offset + end
+            while first < len(spans) and spans[first].end <= start:
+                first += 1
+            line_spans = []
+            for index in range(first, len(spans)):
+                span = spans[index]
+                if span.start >= end:
+                    break
+                line_spans.append(
+                    StyleSpan(max(span.start, start) - start, min(span.end, end) - start, span.style)
+                )
+            lines.append(Content(text[start:end], line_spans))
         offset += len(line) + 1
     return lines
 
