@@ -311,6 +311,19 @@ def test_records_title_row_before_column_names():
     assert rendered(html, 12) == ["一覧", "", "名前: りんご", "値: 赤い"]
 
 
+@pytest.mark.parametrize("width", [40, 2000])
+def test_table_with_too_many_rowspans_has_no_wrong_names(width):
+    # 複製の上限を超えると列の位置が分からなくなるので、別の列の見出しを付けない
+    html = (
+        "<table><tr>" + "<th>固定列" * 100 + "<th>商品<th>価格"
+        "<tr>" + "<td rowspan=0>固定" * 100 + "<td>みかん<td>50円"
+        + "<tr><td>りんご<td>100円" * 501 + "</table>"
+    )
+    lines = rendered(html, width)
+    assert lines[-1] == "りんご 100円"
+    assert not any(": " in line or "│" in line for line in lines)
+
+
 def test_every_line_fits_in_width():
     html = (
         "<h3>見出しがとても長い場合</h3><ul><li>項目<ul><li>入れ子の長い項目</ul></ul>"

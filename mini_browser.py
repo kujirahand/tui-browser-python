@@ -313,7 +313,11 @@ def render_table(table: Table, width: int) -> list[Content]:
 
     ただし、見出しのない表は、見た目のために使われていることが多い。
     幅に収まらないときは、仮の列名を付けずに普通の文章にする。
+    列の位置が分からない表も、別の列の見出しを付けないよう文章にする。
     """
+    if not table.has_columns:
+        return _render_prose(table, width)
+
     # セルのtextは、表示する文字(リンクの番号を含む)と同じ
     widths = [0] * table.column_count
     for row in table.rows:
