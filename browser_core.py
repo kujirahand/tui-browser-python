@@ -241,6 +241,7 @@ class Table:
     rows: tuple[tuple[Cell, ...], ...]
     header_rows: int = 0
     has_caption: bool = False
+    has_columns: bool = True  # Falseなら、セルのcolumnは正しい列を指さない
 
     @property
     def has_heading(self) -> bool:
@@ -392,6 +393,8 @@ _MAX_DEPTH = 200
 _MAX_COLSPAN = 50
 _MAX_SPAN_COLUMN = 200
 _MAX_ROWSPAN = 65534
+# 1つの表の中で、rowspanの続きとして複製するセルの上限
+_MAX_REPEATED_CELLS = 50_000
 
 # nbspなどを残すため、\sではなくHTMLの定義する空白だけをまとめる
 _HTML_SPACES = re.compile(r"[ \t\n\r\f]+")
@@ -799,9 +802,16 @@ class _PageBuilder:
 
         rows: list[tuple[Cell, ...]] = []
         header_rows = 0
+        repeated_cells = 0
+        has_columns = True
         carried: dict[int, tuple[int, Cell]] = {}  # 列 -> (残りの行数, rowspanのセル)
         for group, row_node in _rows(table):
             self._add_anchor(row_node)
+            repeated_cells += len(carried)
+            if repeated_cells > _MAX_REPEATED_CELLS:
+                # 異常な表なので、列をそろえるのをあきらめる
+                carried = {}
+                has_columns = False
             row, next_carried = [], {}
             for column, (remaining, cell) in carried.items():
                 row.append(replace(cell, repeated=True))
@@ -843,7 +853,7 @@ class _PageBuilder:
         if rows:
             # 列名の行しかない表は、その行を中身として扱う
             header_rows = header_rows if header_rows < len(rows) else 0
-            table_data = Table(tuple(rows), header_rows, has_caption)
+            table_data = Table(tuple(rows), header_rows, has_caption, has_columns)
             # 全列にまたがる題名だけでは、列名の行とはいえない
             if all(table_data.is_title_row(row) for row in rows[:header_rows]):
                 table_data = replace(table_data, header_rows=0)

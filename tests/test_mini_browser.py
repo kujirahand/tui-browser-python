@@ -311,6 +311,19 @@ def test_records_title_row_before_column_names():
     assert rendered(html, 12) == ["一覧", "", "名前: りんご", "値: 赤い"]
 
 
+@pytest.mark.parametrize("width", [40, 2000])
+def test_table_with_too_many_rowspans_has_no_wrong_names(width):
+    # 複製の上限を超えると列の位置が分からなくなるので、別の列の見出しを付けない
+    html = (
+        "<table><tr>" + "<th>固定列" * 100 + "<th>商品<th>価格"
+        "<tr>" + "<td rowspan=0>固定" * 100 + "<td>みかん<td>50円"
+        + "<tr><td>りんご<td>100円" * 501 + "</table>"
+    )
+    lines = rendered(html, width)
+    assert lines[-1] == "りんご 100円"
+    assert not any(": " in line or "│" in line for line in lines)
+
+
 def test_every_line_fits_in_width():
     html = (
         "<h3>見出しがとても長い場合</h3><ul><li>項目<ul><li>入れ子の長い項目</ul></ul>"
@@ -319,6 +332,26 @@ def test_every_line_fits_in_width():
     )
     for width in range(14, 60):
         assert all(cell_len(line) <= width for line in rendered(html, width))
+
+
+def test_wrap_keeps_link_ranges():
+    html = '<p>ab <a href="x">cdefgh ij</a> kl<br><a href="y">mn</a></p>'
+    content = render_page(parse_html(html, "https://a.example/"), 6)
+    links = [(content.plain[s.start : s.end], s.style.meta["@click"]) for s in content.spans]
+    assert content.plain.split("\n") == ["ab", "[1]cde", "fgh ij", "kl", "[2]mn"]
+    assert links == [
+        ("[1]cde", "app.open_link(1)"),
+        ("fgh ij", "app.open_link(1)"),
+        ("[2]mn", "app.open_link(2)"),
+    ]
+
+
+@pytest.mark.parametrize("html", ["<pre>" + '<a href="x">a</a> b\n' * 20_000, '<a href="x">a</a><br>' * 20_000])
+def test_many_links_in_one_block_do_not_freeze(html):
+    page = parse_html(html, "https://a.example/")
+    start = time.perf_counter()
+    layout_page(page, 80)
+    assert time.perf_counter() - start < 5  # 行ごとに全リンクを調べると、数十秒かかる
 
 
 def test_block_start_lines():

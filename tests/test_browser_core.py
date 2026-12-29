@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from browser_core import (
@@ -412,6 +414,14 @@ def test_nested_table_keeps_only_inner_data_table():
     assert page.blocks[1].text == "k v\n1 2"
 
 
+def test_rowspan_does_not_multiply_cells_without_limit():
+    # 200列のrowspanが2万行続くと、そのままでは400万個のセルになる
+    html = "<table><tr>" + "<td rowspan=0>b" * 200 + "<tr><td>a" * 20_000 + "</table>"
+    table = table_of(html)
+    assert len(table.rows) == 20_001
+    assert sum(len(row) for row in table.rows) < 100_000
+
+
 @pytest.mark.parametrize(
     "html",
     [
@@ -426,3 +436,12 @@ def test_nested_table_keeps_only_inner_data_table():
 )
 def test_extreme_html_finishes(html):
     assert "x" in "".join(block.text for block in parse_html(html, BASE).blocks)
+
+
+@pytest.mark.parametrize("piece", ["<!--", "<a ", '<a b="'])
+def test_unclosed_markup_finishes_quickly(piece):
+    # 古いPython(3.13.3など)のhtml.parserでは、長さの2乗以上の時間がかかる
+    html = piece * (100_000 // len(piece))
+    start = time.perf_counter()
+    parse_html(html, BASE)
+    assert time.perf_counter() - start < 5
