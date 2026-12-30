@@ -1625,6 +1625,9 @@ async def test_opening_page_closes_form_line(form_app, web):
     async with form_app.run_test(size=(80, 20)) as pilot:
         await visit(pilot, FORM)
         await enter(pilot, B)
+        # アドレスにフォーカスがある状態でのクリックには別Issueの既知の問題があるため、
+        # 先に本文へフォーカスを戻しておく
+        await pilot.press("escape")
         await click_field(pilot, "[F5]")  # 取得中に編集を始める
         assert form_line_visible(form_app)
         web.gates[B].set()
