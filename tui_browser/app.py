@@ -144,13 +144,30 @@ class _CookiePolicy(DefaultCookiePolicy):
     def return_ok_domain(self, cookie, request):
         if self._is_public_suffix(cookie):
             return False
-        if not cookie.domain_specified and _request_hostname(request) == cookie.domain:
-            return True
+        if not cookie.domain_specified:
+            # ホスト限定クッキーは、実ホスト名の完全一致だけで送る(foo.localをfooと読み替えさせない)
+            return _request_hostname(request) == cookie.domain
         return super().return_ok_domain(cookie, request)
 
 
+def _cookie_state(jar) -> dict[tuple[str, str, str], str | None]:
+    return {(c.domain, c.path, c.name): c.value for c in jar}
+
+
+class _CookieJar(MozillaCookieJar):
+    """最後に保存ファイルと同期した時点のクッキーの状態を覚えておくJar。"""
+
+    def __init__(self, filename=None, policy=None) -> None:
+        super().__init__(filename, policy=policy)
+        self.synced: dict[tuple[str, str, str], str | None] = {}
+
+    def load(self, *args, **kwargs) -> None:
+        super().load(*args, **kwargs)
+        self.synced = _cookie_state(self)
+
+
 def _new_cookie_jar(filename: str | None) -> MozillaCookieJar:
-    return MozillaCookieJar(filename, policy=_CookiePolicy())
+    return _CookieJar(filename, policy=_CookiePolicy())
 
 
 def _cookie_jar() -> MozillaCookieJar:
@@ -174,7 +191,8 @@ def _cookie_jar() -> MozillaCookieJar:
 def _save_cookies(jar: MozillaCookieJar) -> None:
     """クッキーを保存する。失敗してもブラウジングは止めず、メモリ上だけで続ける。
 
-    別プロセスが先に保存したクッキーを消さないよう、保存ファイルの最新内容にマージして書く。
+    別プロセスが先に保存したクッキーを消さないよう、保存ファイルの最新内容に、
+    自分が変えた(追加・値の変更・削除した)キーだけを反映して書く。
     """
     if not jar.filename:
         return
@@ -196,14 +214,25 @@ def _save_cookies(jar: MozillaCookieJar) -> None:
                 merged.load(ignore_discard=True)
             except (OSError, ValueError):  # 無い・壊れている・読めない
                 merged.clear()
+            current = _cookie_state(jar)
+            synced = getattr(jar, "synced", {})
             for cookie in jar:
-                merged.set_cookie(cookie)
+                key = (cookie.domain, cookie.path, cookie.name)
+                if key not in synced or synced[key] != cookie.value:
+                    merged.set_cookie(cookie)
+            for domain, cpath, name in synced.keys() - current.keys():
+                try:
+                    merged.clear(domain, cpath, name)
+                except KeyError:  # 既に別プロセスが消している
+                    pass
             # 認証情報を含むので、同じフォルダの一時ファイル(権限0600)に書いて置き換える
             fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
             os.close(fd)
             merged.save(filename=tmp_name, ignore_discard=True)
             os.replace(tmp_name, path)
             tmp_name = None
+            if hasattr(jar, "synced"):
+                jar.synced = current
     except (OSError, ValueError):
         pass
     finally:

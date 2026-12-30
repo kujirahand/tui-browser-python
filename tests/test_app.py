@@ -349,6 +349,51 @@ def test_save_merges_cookies_saved_by_another_jar(tmp_path):
     assert _sent_cookie(loaded, "http://b.example.test/") == "b=2"
 
 
+def test_host_only_cookie_from_local_host_is_not_sent_to_short_host(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "http://foo.local/", "a=1; Path=/")
+    assert _sent_cookie(jar, "http://foo.local/") == "a=1"
+    assert _sent_cookie(jar, "http://foo/") is None
+
+
+def _load_jar(path):
+    jar = app_module._new_cookie_jar(path)
+    jar.load(ignore_discard=True)
+    return jar
+
+
+def test_save_does_not_overwrite_key_changed_by_another_jar(tmp_path):
+    path = str(tmp_path / "c.txt")
+    seed = app_module._new_cookie_jar(path)
+    _set_cookies(seed, "http://example.test/", "sid=old; Path=/")
+    app_module._save_cookies(seed)
+    jar_a = _load_jar(path)
+    jar_b = _load_jar(path)
+    _set_cookies(jar_b, "http://example.test/", "sid=new; Path=/")
+    app_module._save_cookies(jar_b)
+    _set_cookies(jar_a, "http://other.test/", "x=1; Path=/")
+    app_module._save_cookies(jar_a)
+    loaded = _load_jar(path)
+    assert _sent_cookie(loaded, "http://example.test/") == "sid=new"
+    assert _sent_cookie(loaded, "http://other.test/") == "x=1"
+
+
+def test_save_applies_own_deletion_and_keeps_other_additions(tmp_path):
+    path = str(tmp_path / "c.txt")
+    seed = app_module._new_cookie_jar(path)
+    _set_cookies(seed, "http://example.test/", "mine=1; Path=/")
+    app_module._save_cookies(seed)
+    jar_a = _load_jar(path)
+    jar_b = _load_jar(path)
+    _set_cookies(jar_b, "http://b.example.test/", "b=2; Path=/")
+    app_module._save_cookies(jar_b)
+    jar_a.clear("example.test", "/", "mine")
+    app_module._save_cookies(jar_a)
+    loaded = _load_jar(path)
+    assert _sent_cookie(loaded, "http://example.test/") is None
+    assert _sent_cookie(loaded, "http://b.example.test/") == "b=2"
+
+
 def test_cookie_jar_works_when_home_is_unresolvable(server, monkeypatch):
     monkeypatch.delenv("KTB_COOKIE_FILE")
 
