@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from html.parser import HTMLParser
 from itertools import groupby
-from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, quote_plus, unquote, urldefrag, urljoin, urlsplit, urlunsplit
 
 # --- 文字の無害化 -----------------------------------------------------------
 
@@ -57,6 +57,8 @@ _HOST_AND_PORT = re.compile(r"[^/?#:]+:\d+(?=[/?#]|$)")
 _DNS_HOST = re.compile(r"[A-Za-z0-9._-]+")
 _IPV6_HOST = re.compile(r"[0-9A-Fa-f:.]+")
 _URL_SAFE = "%/:=&?~+!$,;'@()*[]"
+_SEARCH_URL = "https://lite.duckduckgo.com/lite/?q="
+_HOST_LABELS = re.compile(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.?")
 
 
 def normalize_url(url: str) -> str:
@@ -106,15 +108,44 @@ def _quote(text: str) -> str:
 
 
 def url_from_input(text: str) -> str:
-    """入力欄の文字列をURLにする。スキームがなければhttpsを補う。"""
+    """入力欄の文字列をURLにする。スキームがなければhttpsを補い、URLらしくなければ検索にする。"""
     text = text.strip()
     if not text:
-        raise InvalidURLError("URLかリンクの番号を入力してください")
+        raise InvalidURLError("URL、検索語句、またはリンクの番号を入力してください")
     if text.startswith("//"):
         text = "https:" + text
-    elif _HOST_AND_PORT.match(text) or not _SCHEME.match(text):
+    elif _HOST_AND_PORT.match(text):
+        text = "https://" + text
+    elif not _SCHEME.match(text):
+        if _is_search(text):
+            return search_url(text)
         text = "https://" + text
     return normalize_url(text)
+
+
+def search_url(query: str) -> str:
+    """検索語句から、DuckDuckGo Liteの検索結果のURLを作る。"""
+    return normalize_url(_SEARCH_URL + quote_plus(query.strip()))
+
+
+def _is_search(text: str) -> bool:
+    """スキームのない入力が、URLではなく検索語句かを返す。ホスト部で判定する。"""
+    host = re.split(r"[/?#]", text, maxsplit=1)[0]
+    has_path = len(text) > len(host) and text[len(host)] == "/"
+    if host.startswith("["):
+        return False
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii")  # idnaは「。」もドットとして扱う
+        except UnicodeError:
+            return True
+    if host.lower() == "localhost":
+        return False
+    if not _HOST_LABELS.fullmatch(host):
+        return True
+    if "." in host:
+        return False
+    return not has_path
 
 
 def link_number_from_input(text: str) -> int | None:

@@ -704,6 +704,8 @@ class MiniBrowser(App[None]):
         Binding("ctrl+r", "reload", "再読込", priority=True),
         Binding("ctrl+t", "toggle_view", "本文/全体", priority=True),
         Binding("ctrl+l", "focus_address", "入力欄", priority=True),
+        Binding("ctrl+g", "toggle_images", "画像", priority=True),
+        Binding("ctrl+i", "toggle_images", "画像", show=False, priority=True),
         Binding("ctrl+q", "quit", "終了", priority=True),
         Binding("escape", "focus_body", show=False, priority=True),
         Binding("up", "scroll_body('up')", show=False),
@@ -737,6 +739,7 @@ class MiniBrowser(App[None]):
         fetcher: Fetcher = fetch_page,
         image_support: ImageSupport | None = None,
         image_fetcher: ImageFetcher = fetch_image,
+        images_enabled: bool = True,
     ) -> None:
         super().__init__()
         self.history = History()
@@ -751,12 +754,14 @@ class MiniBrowser(App[None]):
         self._address_focused_at_load = False
         self._image_support = image_support  # Noneなら、画像は取得も表示もしない
         self._image_fetcher = image_fetcher
+        self._images_enabled = images_enabled
         self._images: dict[str, PILImage.Image] = {}  # 開いているページの、取得した画像
         self._requested_images: set[str] = set()
+        self._image_generation = 0  # 画像をOFFにするたびに増やす
         self._image_redraw_pending = False
 
     def compose(self) -> ComposeResult:
-        yield Input(placeholder="URL、またはリンクの番号", id="address")
+        yield Input(placeholder="URL、検索語句、またはリンクの番号", id="address")
         # 最初のページを開くまで、本文はフォーカスを受け取らない
         with Body(id="body", can_focus=False):
             yield PageView(self._image_support)
@@ -853,6 +858,24 @@ class MiniBrowser(App[None]):
         else:
             self._show_view(self.page.main if self.view is self.page else self.page)
             self._show_summary()
+
+    def action_toggle_images(self) -> None:
+        if self._image_support is None:
+            self._show_status("この端末では画像を表示できません", error=True)
+            return
+        self._images_enabled = not self._images_enabled
+        if self._images_enabled:
+            self._show_status("画像をONにしました")
+            self._load_images()
+        else:
+            self._image_generation += 1  # 取得中のスレッドを止める
+            self._images = {}
+            self._requested_images = set()
+            if self.view is not None:
+                self.query_one(PageView).show(self.view, self._images)
+            self._show_status("画像をOFFにしました")
+        if self.view is not None:
+            self._show_mode()
 
     def action_focus_address(self) -> None:
         self._leave_command_mode()
@@ -999,7 +1022,7 @@ class MiniBrowser(App[None]):
 
     def _load_images(self) -> None:
         """表示している範囲の、まだ取得していない画像を取得する。"""
-        if self._image_support is None or self.page is None or self.view is None:
+        if not self._images_enabled or self._image_support is None or self.page is None or self.view is None:
             return
         urls: deque[str] = deque()
         for url in dict.fromkeys(url for block in self.view.blocks for url in block.images):
@@ -1009,11 +1032,11 @@ class MiniBrowser(App[None]):
                 self._requested_images.add(url)
                 urls.append(url)
         for _ in range(min(len(urls), _IMAGE_THREADS)):
-            threading.Thread(target=self._fetch_images, args=(self.page, urls), daemon=True).start()
+            threading.Thread(target=self._fetch_images, args=(self.page, urls, self._image_generation), daemon=True).start()
 
-    def _fetch_images(self, page: Page, urls: deque[str]) -> None:
-        """別スレッドで動く。別のページを開いたら、残りは取得しない。"""
-        while self.page is page:
+    def _fetch_images(self, page: Page, urls: deque[str], generation: int) -> None:
+        """別スレッドで動く。別のページを開くか画像をOFFにしたら、残りは取得しない。"""
+        while self.page is page and self._image_generation == generation and self._images_enabled:
             try:
                 url = urls.popleft()
             except IndexError:
@@ -1028,7 +1051,7 @@ class MiniBrowser(App[None]):
                 return  # アプリが先に終了した
 
     def on_mini_browser_image_fetched(self, message: ImageFetched) -> None:
-        if message.page is not self.page:
+        if message.page is not self.page or not self._images_enabled:
             return
         self._images[message.url] = message.image
         if not self._image_redraw_pending:
@@ -1055,10 +1078,15 @@ class MiniBrowser(App[None]):
         self.view = view
         self.query_one(PageView).show(view, self._images)
         self._load_images()
-        self.query_one("#mode", Static).update(
-            " [ページ全体]" if view is self.page else " [本文のみ]"
-        )
+        self._show_mode()
         self.query_one("#body", VerticalScroll).scroll_home(animate=False)
+
+    def _show_mode(self) -> None:
+        """画面下に、表示している範囲と、画像がOFFであることを表示する。"""
+        mode = " [ページ全体]" if self.view is self.page else " [本文のみ]"
+        if not self._images_enabled:
+            mode += " [画像OFF]"
+        self.query_one("#mode", Static).update(mode)
 
     def _go_to_fragment(self, fragment: str) -> bool:
         """#以降が指す位置に移動する。本文になければ、ページ全体から探す。"""
@@ -1095,13 +1123,18 @@ def main() -> None:
     parser.add_argument(
         "--install", action="store_true", help="ktbコマンドをPATHにインストールして終了する"
     )
+    parser.add_argument("--no-images", action="store_true", help="画像を取得も表示もしない")
     args = parser.parse_args()
     if args.install:
         if args.url is not None:
             parser.error("--installとURLは同時に指定できません")
+        if args.no_images:
+            parser.error("--installと--no-imagesは同時に指定できません")
         try:
             print(install_command())
         except InstallError as error:
             sys.exit(str(error))
         return
-    MiniBrowser(args.url, image_support=detect_image_support()).run()
+    MiniBrowser(
+        args.url, image_support=detect_image_support(), images_enabled=not args.no_images
+    ).run()

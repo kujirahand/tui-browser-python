@@ -12,6 +12,7 @@ Windows、macOS、Linuxで動くように作っています。
 ```sh
 uv run ktb.py
 uv run ktb.py https://www.python.org/   # 開くページを指定する場合
+uv run ktb.py --no-images               # 画像を取得せずに起動する場合
 ```
 
 [just](https://github.com/casey/just)を入れていれば、次のようにも起動できます。
@@ -40,6 +41,7 @@ uv run ktb.py --install
 入力欄にURLを入れてEnterを押します。`https://`は省略できます。
 リンクは`[1]説明`のように表示されます。番号を入力してEnterを押すか、クリックすると移動します。
 数字だけの入力は、常にリンクの番号として扱います。
+URLでない言葉(`python チュートリアル`、`プログラミング`など)は、[DuckDuckGo Lite](https://lite.duckduckgo.com/lite/)で検索します。
 
 ページを開くと、本文にフォーカスが移ります。番号はそのまま打てます。
 別のURLを入力するときは、Ctrl+Lか、クリックで入力欄を選びます。Escで本文に戻ります。
@@ -51,6 +53,7 @@ uv run ktb.py --install
 | Ctrl+R | 再読込 |
 | Ctrl+T | 本文だけの表示と、ページ全体の表示を切り替え |
 | Ctrl+L | 入力欄を選択 |
+| Ctrl+G / Ctrl+I | 画像のONとOFFを切り替え |
 | Esc | 本文を選択(コマンドモードの取り消し) |
 | : | コマンドモードに入る(本文を選択しているとき) |
 | ↑ ↓ PageUp PageDown | スクロール |
@@ -95,6 +98,8 @@ kittyの画像表示の方式(Unicodeプレースホルダー)かSixelに対応�
 - 表示するのはPNG、JPEG、GIF(最初のコマだけ)、WebPです。SVGなどは文字だけになります。
 - 1ページで取得するのは50枚までです。5MBか2500万画素を超える画像と、縦か横が32ピクセル未満の画像は表示しません。
 - 画面の幅と、20行の高さに収まるように縮めます。表の中の画像は、表の下にまとめて表示します。
+- Ctrl+G / Ctrl+Iか`--no-images`で画像をOFFにできます。OFFの間は画像を取得しないので、画像の多いページを軽く読めます。
+  画面の下に`[画像OFF]`と表示します。もう一度Ctrl+G / Ctrl+Iを押すと、そのページの画像を改めて取得します。
 
 ## 制限
 

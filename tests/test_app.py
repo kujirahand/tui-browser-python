@@ -1193,3 +1193,94 @@ async def test_command_typed_key_by_key(app, web):
         await pilot.press(":", *"open ", *B, "enter")
         await wait_until(pilot, lambda: app.page.url == B)
         assert not command_line_visible(app)
+
+
+def mode(app):
+    return str(app.query_one("#mode", Static).content)
+
+
+async def test_images_are_not_fetched_when_disabled(web, images):
+    from textual_image.widget import HalfcellImage
+
+    app = MiniBrowser(
+        fetcher=web,
+        image_support=ImageSupport(HalfcellImage, 10, 20),
+        image_fetcher=images,
+        images_enabled=False,
+    )
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, PICTURES)
+        await pilot.pause(0.2)
+        assert images.requests == []
+        assert len(app.query(".image")) == 0
+        assert mode(app) == " [本文のみ] [画像OFF]"
+
+
+async def test_toggle_images(image_app, images):
+    async with image_app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, PICTURES)
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 2)
+        assert mode(image_app) == " [本文のみ]"
+
+        await image_app.run_action("toggle_images")
+        await pilot.pause()
+        assert len(image_app.query(".image")) == 0
+        assert status(image_app) == "画像をOFFにしました"
+        assert mode(image_app) == " [本文のみ] [画像OFF]"
+        images.requests.clear()
+
+        await pilot.press("ctrl+t")  # OFFの間は、ページ全体にしても取得しない
+        await pilot.pause(0.2)
+        assert images.requests == []
+        assert mode(image_app) == " [ページ全体] [画像OFF]"
+        await pilot.press("ctrl+t")
+
+        await image_app.run_action("toggle_images")
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 2)
+        assert status(image_app) == "画像をONにしました"
+        assert sorted(images.requests) == ["1.png", "2.png", "none.png"]
+        assert mode(image_app) == " [本文のみ]"
+
+
+async def test_toggle_images_with_ctrl_g(image_app):
+    async with image_app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, PICTURES)
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 2)
+
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert len(image_app.query(".image")) == 0
+        assert status(image_app) == "画像をOFFにしました"
+        assert mode(image_app) == " [本文のみ] [画像OFF]"
+
+
+async def test_toggle_images_without_support(web, images):
+    app = MiniBrowser(fetcher=web, image_fetcher=images)
+    async with app.run_test() as pilot:
+        await visit(pilot, PICTURES)
+        await app.run_action("toggle_images")
+        await pilot.pause(0.2)
+        assert status(app) == "この端末では画像を表示できません"
+        assert images.requests == []
+        assert app._images_enabled  # 状態は変わらない
+        assert "[画像OFF]" not in mode(app)
+
+
+async def test_toggle_off_stops_image_fetching(image_app, images):
+    url = "https://site.example/many-pictures"
+    SITE[url] = "<main>" + "".join(f'<p><img src="{n}.png"></p>' for n in range(1, 9)) + "</main>"
+    images.gate.clear()
+    async with image_app.run_test(size=(60, 40)) as pilot:
+        await visit(pilot, url)
+        await pilot.pause(0.2)
+        await image_app.run_action("toggle_images")
+        await pilot.pause()
+        images.gate.set()
+        await pilot.pause(0.5)
+        assert len(images.requests) <= 4  # 取得中だった分(スレッド数)だけ
+        assert len(image_app.query(".image")) == 0
+
+        images.requests.clear()
+        await image_app.run_action("toggle_images")
+        await wait_until(pilot, lambda: len(image_app.query(".image")) == 8)
+        assert len(images.requests) == 8

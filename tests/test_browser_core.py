@@ -17,6 +17,7 @@ from tui_browser.browser_core import (
     parse_plain_text,
     remove_control_chars,
     resolve_link,
+    search_url,
     url_from_input,
 )
 
@@ -69,6 +70,47 @@ def test_control_chars_never_reach_page(escape):
 )
 def test_url_from_input(text, expected):
     assert url_from_input(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("python チュートリアル", "python+%E3%83%81%E3%83%A5%E3%83%BC%E3%83%88%E3%83%AA%E3%82%A2%E3%83%AB"),
+        ("python tutorial", "python+tutorial"),
+        ("プログラミング", "%E3%83%97%E3%83%AD%E3%82%B0%E3%83%A9%E3%83%9F%E3%83%B3%E3%82%B0"),
+        ("python", "python"),
+        ("c++ 入門", "c%2B%2B+%E5%85%A5%E9%96%80"),
+    ],
+)  # fmt: skip
+def test_non_url_input_is_searched(text, query):
+    assert url_from_input(text) == f"https://lite.duckduckgo.com/lite/?q={query}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("example.com/a?b=c", "https://example.com/a?b=c"),
+        ("localhost:8000", "https://localhost:8000/"),
+        ("localhost", "https://localhost/"),
+        ("[::1]", "https://[::1]/"),
+        ("[::1]:80", "https://[::1]:80/"),
+        ("example.com", "https://example.com/"),
+        ("example.com/日本", "https://example.com/%E6%97%A5%E6%9C%AC"),
+        ("日本語.jp", "https://xn--wgv71a119e.jp/"),
+        ("example。com", "https://example.com/"),
+        ("example.com/a b", "https://example.com/a%20b"),
+        ("example.com/?q=hello world", "https://example.com/?q=hello%20world"),
+        ("localhost/my file", "https://localhost/my%20file"),
+        ("a/b/c", "https://a/b/c"),
+        ("intranet/private", "https://intranet/private"),
+    ],
+)
+def test_url_like_input_is_not_searched(text, expected):
+    assert url_from_input(text) == expected
+
+
+def test_search_url():
+    assert search_url(" a b&c ") == "https://lite.duckduckgo.com/lite/?q=a+b%26c"
 
 
 @pytest.mark.parametrize(
