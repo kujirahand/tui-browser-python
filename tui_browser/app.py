@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import ssl
 import sys
 import threading
@@ -14,7 +15,7 @@ import urllib.request
 from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.message import Message as Headers
 from http.client import HTTPException
 from itertools import takewhile
@@ -40,6 +41,8 @@ from textual.widgets import Input, Static
 from tui_browser.browser_core import (
     Block,
     BlockKind,
+    FieldValue,
+    FormField,
     History,
     InvalidURLError,
     Navigation,
@@ -47,7 +50,9 @@ from tui_browser.browser_core import (
     Page,
     Span,
     Table,
+    build_form_request,
     decode_body,
+    format_field_text,
     is_same_page_link,
     link_number_from_input,
     normalize_url,
@@ -92,12 +97,41 @@ def fetch_page(
     url: str, *, timeout: float = TIMEOUT_SECONDS, max_bytes: int = MAX_BODY_BYTES
 ) -> Page:
     """ページを取得して解析する。失敗したらFetchErrorを送出する。"""
+    return _fetch_document(url, timeout=timeout, max_bytes=max_bytes)
+
+
+def fetch_page_post(
+    url: str, data: bytes, *, timeout: float = TIMEOUT_SECONDS, max_bytes: int = MAX_BODY_BYTES
+) -> Page:
+    """フォームのデータをPOSTして、返ってきたページを解析する。失敗したらFetchErrorを送出する。"""
+    return _fetch_document(
+        url,
+        method="POST",
+        data=data,
+        content_type="application/x-www-form-urlencoded",
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
+
+
+def _fetch_document(
+    url: str,
+    *,
+    method: str = "GET",
+    data: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float,
+    max_bytes: int,
+) -> Page:
     response = _download(
         url,
         accept="text/html,application/xhtml+xml,text/plain;q=0.8",
         content_types=(*_HTML_TYPES, "text/plain"),
         timeout=timeout,
         max_bytes=max_bytes,
+        method=method,
+        data=data,
+        content_type=content_type,
     )
     text = decode_body(response.body, response.headers.get_content_charset())
     if response.content_type == "text/plain":
@@ -149,13 +183,23 @@ class _Response:
 
 
 def _download(
-    url: str, *, accept: str, content_types: Collection[str], timeout: float, max_bytes: int
+    url: str,
+    *,
+    accept: str,
+    content_types: Collection[str],
+    timeout: float,
+    max_bytes: int,
+    method: str = "GET",
+    data: bytes | None = None,
+    content_type: str | None = None,
 ) -> _Response:
     """URLの中身を取得する。失敗したらFetchErrorを送出する。"""
     try:
+        headers = {"User-Agent": USER_AGENT, "Accept": accept}
+        if content_type:
+            headers["Content-Type"] = content_type
         request = urllib.request.Request(
-            normalize_url(url),
-            headers={"User-Agent": USER_AGENT, "Accept": accept},
+            normalize_url(url), data=data, headers=headers, method=method
         )
         # 証明書はOSの証明書ストアで検証する。Pythonが既定で参照する証明書ファイルは、
         # 環境によって(uvで入れたmacOSのPythonなど)ルート証明書が足りない
@@ -308,7 +352,7 @@ def render_spans(
 
     文字色が既に決まっている文字(見出しなど)は、青が背景と合わないことがあるため、
     文字色を変えず下線だけにする。先頭のリンク番号「[NN]」だけは、見出しの中でも
-    バッジの色にする。
+    バッジの色にする。フォームの欄は、色を付けずに下線とクリックの動作を付ける。
 
     badgedは、既に現れたリンクの番号。リンクが複数のブロックにまたがると、後ろの
     ブロックの本文が偶然「[NN]」で始まることがあるため、バッジは最初に現れたSpanに
@@ -319,7 +363,10 @@ def render_spans(
     parts = []
     for span in spans:
         style = base
-        if span.link is not None:
+        if span.form is not None:
+            style += Style(underline=True)
+            style += Style.from_meta({"@click": f"app.form_field({span.form})"})
+        elif span.link is not None:
             if base.foreground is None:
                 style += Style(foreground=_LINK_COLOR)
             style += Style(underline=True)
@@ -373,10 +420,53 @@ def _nest_prefix(nest: tuple[Nest, ...], width: int) -> str:
     return "".join(_QUOTE_BAR if item is Nest.QUOTE else "  " for item in nest[-limit:])
 
 
-def render_block(block: Block, width: int, badged: set[int] | None = None) -> list[Content]:
-    """1つのブロックを、折り返し済みの行にする。badgedはrender_spansと同じ。"""
+FormValues =Mapping[tuple[int, int], FieldValue]  # (formの位置, 欄の位置) -> 上書きした値
+
+
+def _refresh_spans(spans: tuple[Span, ...], page: Page, form_values: FormValues) -> tuple[Span, ...]:
+    """欄の文字を、上書きした値で作り直す。"""
+    result = []
+    for span in spans:
+        location = page.form_location(span.form) if span.form is not None else None
+        if location is not None and location in form_values:
+            field: FormField = page.forms[location[0]].fields[location[1]]
+            value = form_values[location]
+            if isinstance(value, bool):
+                text = format_field_text(field, span.form, checked=value)
+            else:
+                text = format_field_text(field, span.form, value=value)
+            span = replace(span, text=text)
+        result.append(span)
+    return tuple(result)
+
+
+def _refresh_block(block: Block, page: Page, form_values: FormValues) -> Block:
+    if block.table is None:
+        return replace(block, spans=_refresh_spans(block.spans, page, form_values))
+    rows = tuple(
+        tuple(
+            replace(cell, spans=_refresh_spans(cell.spans, page, form_values)) for cell in row
+        )
+        for row in block.table.rows
+    )
+    return replace(block, table=replace(block.table, rows=rows))
+
+
+def render_block(
+    block: Block,
+    width: int,
+    badged: set[int] | None = None,
+    form_values: FormValues | None = None,
+    page: Page | None = None,
+) -> list[Content]:
+    """1つのブロックを、折り返し済みの行にする。badgedはrender_spansと同じ。
+
+    欄の値を上書きするときは、欄の位置を引くために、ブロックを含むpageも渡す。
+    """
     if badged is None:
         badged = set()
+    if form_values and page is not None:
+        block = _refresh_block(block, page, form_values)
     base = Style()
     marker = ""
     nest = block.nest
@@ -535,7 +625,10 @@ class ImagePlace:
 
 
 def layout_page(
-    page: Page, width: int, image_size: ImageSizer = lambda url, width: None
+    page: Page,
+    width: int,
+    image_size: ImageSizer = lambda url, width: None,
+    form_values: FormValues | None = None,
 ) -> tuple[Content, list[int], list[ImagePlace]]:
     """ページ全体の表示内容と、各ブロックが始まる行の番号と、画像の場所を返す。
 
@@ -554,7 +647,7 @@ def layout_page(
             )
             lines.append(Content(_nest_prefix(shared, width).rstrip()))
         starts.append(len(lines))
-        lines += render_block(block, width, badged)
+        lines += render_block(block, width, badged, form_values, page)
         prefix = _nest_prefix(block.nest, width)
         x = cell_len(prefix)
         for url in block.images:
@@ -567,8 +660,8 @@ def layout_page(
     return Content("\n").join(lines), starts, places
 
 
-def render_page(page: Page, width: int) -> Content:
-    return layout_page(page, width)[0]
+def render_page(page: Page, width: int, form_values: FormValues | None = None) -> Content:
+    return layout_page(page, width, form_values=form_values)[0]
 
 
 # --- 画像 -------------------------------------------------------------------
@@ -637,12 +730,19 @@ class PageView(Static):
         self._block_lines: list[int] = []
         self._image_support = image_support
         self._images: Mapping[str, PILImage.Image] = {}
+        self._form_values: FormValues = {}
         # (URL, そのURLの何番目か) -> 表示中の部品
         self._image_widgets: dict[tuple[str, int], Widget] = {}
 
-    def show(self, page: Page, images: Mapping[str, PILImage.Image]) -> None:
+    def show(
+        self,
+        page: Page,
+        images: Mapping[str, PILImage.Image],
+        form_values: FormValues | None = None,
+    ) -> None:
         self._page = page
         self._images = images
+        self._form_values = form_values or {}
         self._redraw()
 
     @property
@@ -668,7 +768,7 @@ class PageView(Static):
         if self._page is not None:
             self._wrapped_width = self.size.width
             content, self._block_lines, places = layout_page(
-                self._page, self._wrapped_width, self._image_size
+                self._page, self._wrapped_width, self._image_size, self._form_values
             )
             self.update(content)
             self._place_images(places)
@@ -709,6 +809,9 @@ class PageView(Static):
 # --- 画面 -------------------------------------------------------------------
 
 Fetcher = Callable[[str], Page]
+Poster = Callable[[str, bytes], Page]
+# :fillで値を入れられない欄(selectは別に扱う)
+_NO_FILL_TYPES = frozenset({"checkbox", "radio", "submit", "image", "reset", "button", "file", "hidden"})
 ImageFetcher = Callable[[str], PILImage.Image]
 _IMAGE_REDRAW_SECONDS = 0.1  # 続けて届いた画像を、まとめて表示する間隔
 
@@ -777,6 +880,10 @@ class MiniBrowser(App[None]):
     #command-line.active { display: block; }
     #command-prompt { width: 1; }
     #command { width: 1fr; height: 1; border: none; padding: 0; }
+    #form-line { height: 1; display: none; }
+    #form-line.active { display: block; }
+    #form-label { width: auto; padding-right: 1; text-style: bold; }
+    #form-input { width: 1fr; height: 1; border: none; padding: 0; }
     """
 
     # 入力欄で文字を打っている間も効くよう、priorityを付ける
@@ -822,12 +929,20 @@ class MiniBrowser(App[None]):
         image_support: ImageSupport | None = None,
         image_fetcher: ImageFetcher = fetch_image,
         images_enabled: bool = True,
+        poster: Poster = fetch_page_post,
     ) -> None:
         super().__init__()
         self.history = History()
         self.page: Page | None = None  # 開いているページの全体
         self.view: Page | None = None  # 表示している範囲。pageかpage.main
         self._fetcher = fetcher
+        self._poster = poster
+        # フォームの欄の、編集した値。キーはPage.form_field_keyで、表示の範囲が変わっても残る
+        self._form_overrides: dict[tuple[int, int], FieldValue] = {}
+        self._editing: tuple[int, int] | None = None  # 編集行で編集中の欄
+        # POSTのスレッドが動いている間はTrue(二重送信を防ぐ)。画面遷移では解除しない
+        self._posting = False
+        self._post_request_id: int | None = None  # 動いているPOSTの取得の番号
         self._start_url = start_url
         self._request_id = 0
         self._navigation = Navigation.VISIT
@@ -857,6 +972,9 @@ class MiniBrowser(App[None]):
         with Horizontal(id="command-line"):
             yield Static(":", id="command-prompt", markup=False)
             yield Input(id="command")
+        with Horizontal(id="form-line"):
+            yield Static("", id="form-label", markup=False)
+            yield Input(id="form-input")
         # ボタンと表示範囲と状態を1行に並べる。幅が足りなければ、右端の状態が省略される
         with Horizontal(id="bar"):
             for button_id, label, _ in _NAV_BUTTONS:
@@ -927,6 +1045,9 @@ class MiniBrowser(App[None]):
             self.action_focus_body()  # 入力欄を隠してから実行する
             self._execute_command(event.value)
             return
+        if event.input.id == "form-input":
+            self._commit_form_edit(event.value)
+            return
         number = link_number_from_input(event.value)
         if number is None:
             self._open_input(event.value)
@@ -979,8 +1100,7 @@ class MiniBrowser(App[None]):
             self._image_generation += 1  # 取得中のスレッドを止める
             self._images = {}
             self._requested_images = set()
-            if self.view is not None:
-                self.query_one(PageView).show(self.view, self._images)
+            self._redraw_view()
             self._show_status("画像をOFFにしました")
         if self.view is not None:
             self._show_mode()
@@ -997,6 +1117,7 @@ class MiniBrowser(App[None]):
 
     def action_focus_body(self) -> None:
         self._leave_command_mode()
+        self._leave_form_edit()
         body = self.query_one(Body)
         if not body.can_focus:
             # ページを開く前は本文に移れないので、入力欄を出したまま、そこへ戻す
@@ -1052,6 +1173,8 @@ class MiniBrowser(App[None]):
         # Esc以外(Tab、クリックなど)で抜けたときも、入力欄を隠す
         if event.widget.id == "command":
             self._leave_command_mode()
+        elif event.widget.id == "form-input":
+            self._leave_form_edit()
         elif event.widget.id == "address" and self.query_one(Body).can_focus:
             # クリックなどで本文へ移ったときに、入力行が残り続けないようにする。
             # ページを開く前は、戻る先がなくならないよう出したままにする
@@ -1076,6 +1199,12 @@ class MiniBrowser(App[None]):
             else:
                 self._show_status(f"URLを指定してください: {name} <URL>", error=True)
             return
+        if name == "submit":
+            self._command_submit(argument)
+            return
+        if name == "fill":
+            self._command_fill(argument)
+            return
         actions = {
             "q": self.exit,  # action_quitはasyncなので、直接は呼べない
             "quit": self.exit,
@@ -1091,6 +1220,200 @@ class MiniBrowser(App[None]):
             self._show_status(f"{name}には引数を付けられません: {text}", error=True)
         else:
             action()
+
+    # フォーム
+
+    def action_form_field(self, number: int) -> None:
+        """欄のクリック。欄の種類に応じて、送信、切り替え、編集を行う。"""
+        location = self.view.form_location(number) if self.view else None
+        if location is None:
+            self._show_status("その番号の欄はありません", error=True)
+            return
+        form_index, field_index = location
+        form = self.view.forms[form_index]
+        field = form.fields[field_index]
+        kind = field.type
+        if field.disabled:
+            self._show_status(f"[F{number}]は無効な欄です", error=True)
+        elif kind in ("submit", "image"):
+            self._submit_form(form_index, field_index)
+        elif kind == "checkbox":
+            checked = self._field_override(form_index, field_index, field.checked)
+            self._set_field(form_index, field_index, not checked)
+            self._redraw_view()
+        elif kind == "radio":
+            self._set_field(form_index, field_index, True)
+            if field.name:
+                for index, other in enumerate(form.fields):
+                    if index != field_index and other.type == "radio" and other.name == field.name:
+                        self._set_field(form_index, index, False)
+            self._redraw_view()
+        elif kind == "select" and field.multiple:
+            self._show_status("複数選択のセレクトは編集できません", error=True)
+        elif kind == "select":
+            self._cycle_select(number, form_index, field_index)
+        elif kind in ("reset", "button"):
+            self._show_status(f"[F{number}]のボタンには対応していません", error=True)
+        elif kind == "file":
+            self._show_status("ファイルの選択には対応していません", error=True)
+        else:
+            self._open_form_edit(number, form_index, field_index)
+
+    def _field_override(self, form_index: int, field_index: int, default):
+        key = self.view.form_field_key(form_index, field_index)
+        return self._form_overrides.get(key, default)
+
+    def _set_field(self, form_index: int, field_index: int, value: FieldValue) -> None:
+        self._form_overrides[self.view.form_field_key(form_index, field_index)] = value
+
+    def _form_values(self) -> dict[tuple[int, int], FieldValue]:
+        """表示している範囲の、編集した値。"""
+        values = {}
+        if self.view is not None and self._form_overrides:
+            for form_index, form in enumerate(self.view.forms):
+                for field_index in range(len(form.fields)):
+                    key = self.view.form_field_key(form_index, field_index)
+                    if key in self._form_overrides:
+                        values[(form_index, field_index)] = self._form_overrides[key]
+        return values
+
+    def _redraw_view(self) -> None:
+        if self.view is not None:
+            self.query_one(PageView).show(self.view, self._images, self._form_values())
+
+    def _cycle_select(self, number: int, form_index: int, field_index: int) -> None:
+        """selectの選択を、次の(disabledでない)optionに移す。上書きには位置を入れる。"""
+        field = self.view.forms[form_index].fields[field_index]
+        candidates = [i for i in range(len(field.options)) if i not in field.disabled_options]
+        if not candidates:
+            self._show_status(f"[F{number}]には選べる項目がありません", error=True)
+            return
+        current = self._field_override(form_index, field_index, None)
+        if isinstance(current, tuple):
+            current = current[0] if current else None
+        if isinstance(current, bool):
+            current = None
+        if isinstance(current, int):
+            position = current
+        elif isinstance(current, str):
+            position = next((i for i in candidates if field.options[i][0] == current), -1)
+        else:
+            position = field.selected_options[0] if field.selected_options else -1
+        chosen = next((i for i in candidates if i > position), candidates[0])
+        self._set_field(form_index, field_index, chosen)
+        self._redraw_view()
+        self._show_status(format_field_text(field, number, value=chosen))
+
+    def _open_form_edit(self, number: int, form_index: int, field_index: int) -> None:
+        field = self.view.forms[form_index].fields[field_index]
+        value = self._field_override(form_index, field_index, field.value)
+        self._editing = self.view.form_field_key(form_index, field_index)
+        # 欄の名前はページ側の生の値なので、_show_statusと同じく無害化してから表示する
+        label = remove_control_chars(field.name or field.type).replace("\n", " ")
+        self.query_one("#form-label", Static).update(f"[F{number}]{label}")
+        self.query_one("#form-line").add_class("active")
+        form_input = self.query_one("#form-input", Input)
+        # 値を入れる前に隠す設定にして、パスワードが一瞬でも見えないようにする
+        form_input.password = field.type == "password"
+        form_input.value = value
+        # action_focus_addressと同じく、続けて届いたキーも編集行に送られる
+        self.screen.set_focus(form_input)
+        form_input.cursor_position = len(value)
+
+    def _leave_form_edit(self) -> None:
+        self._editing = None
+        self.query_one("#form-line").remove_class("active")
+        form_input = self.query_one("#form-input", Input)
+        form_input.value = ""
+        form_input.password = False
+
+    def _commit_form_edit(self, value: str) -> None:
+        key = self._editing
+        self.action_focus_body()  # 編集行を隠してから反映する
+        if key is not None:
+            self._form_overrides[key] = value
+            self._redraw_view()
+
+    def _command_submit(self, argument: str) -> None:
+        """:submit [N] — N番目(省略なら最初)のフォームを、submitを押さずに送信する。"""
+        forms = self.view.forms if self.view else ()
+        if not forms:
+            self._show_status("送信できるフォームがありません", error=True)
+            return
+        index = 0
+        if argument:
+            if not argument.isdecimal() or len(argument) > 9:
+                self._show_status("フォームの番号を指定してください: submit [N]", error=True)
+                return
+            index = int(argument) - 1
+            if not 0 <= index < len(forms):
+                self._show_status("その番号のフォームはありません", error=True)
+                return
+        self._submit_form(index, None)
+
+    def _command_fill(self, argument: str) -> None:
+        """:fill F番号 値 — 欄に値を入れる。"""
+        number_text, *rest = argument.split(maxsplit=1) or [""]
+        match = re.fullmatch(r"\[?[Ff]?(\d{1,9})\]?", number_text)
+        if match is None:
+            self._show_status("欄の番号を指定してください: fill F番号 値", error=True)
+            return
+        number = int(match.group(1))
+        location = self.view.form_location(number) if self.view else None
+        if location is None:
+            self._show_status("その番号の欄はありません", error=True)
+            return
+        form_index, field_index = location
+        field = self.view.forms[form_index].fields[field_index]
+        value = rest[0] if rest else ""
+        if field.disabled:
+            self._show_status(f"[F{number}]は無効な欄です", error=True)
+            return
+        if field.type == "select" and field.multiple:
+            self._show_status("複数選択のセレクトは編集できません", error=True)
+            return
+        if field.type == "select":
+            candidates = [i for i in range(len(field.options)) if i not in field.disabled_options]
+            chosen = next((i for i in candidates if field.options[i][0] == value), None)
+            if chosen is None:
+                chosen = next((i for i in candidates if field.options[i][1] == value), None)
+            if chosen is None:
+                self._show_status(f"[F{number}]に「{value}」という項目はありません", error=True)
+                return
+            self._set_field(form_index, field_index, chosen)
+        elif field.type == "password":
+            # コマンドの入力は隠されないので、パスワードは編集行で入れてもらう
+            message = f"[F{number}]はパスワードの欄です。クリックして、画面の下の編集行で入力してください"
+            self._show_status(message, error=True)
+            return
+        elif field.type in _NO_FILL_TYPES:
+            self._show_status(f"[F{number}]には:fillで値を入れられません", error=True)
+            return
+        else:
+            self._set_field(form_index, field_index, value)
+        self._redraw_view()
+        self._show_status(f"[F{number}]に値を入れました")
+
+    def _submit_form(self, form_index: int, submitter: int | None) -> None:
+        form = self.view.forms[form_index]
+        if form.incomplete:
+            message = "欄や項目が多すぎて読み切れなかったため、このフォームは送信できません"
+            self._show_status(message, error=True)
+            return
+        overrides = {}
+        for field_index in range(len(form.fields)):
+            key = self.view.form_field_key(form_index, field_index)
+            if key in self._form_overrides:
+                overrides[field_index] = self._form_overrides[key]
+        try:
+            url, method, body = build_form_request(self.page.url, form, overrides, submitter)
+        except InvalidURLError as error:
+            self._show_status(str(error), error=True)
+            return
+        if method == "POST" and self._posting:
+            self._show_status("送信中です。結果が届くまで、次の送信はできません", error=True)
+            return
+        self._load(url, Navigation.VISIT, body=body, sending=True)
 
     # ページの取得
 
@@ -1109,27 +1432,35 @@ class MiniBrowser(App[None]):
         else:
             self._load(url, navigation)
 
-    def _load(self, url: str, navigation: Navigation) -> None:
+    def _load(
+        self, url: str, navigation: Navigation, *, body: bytes | None = None, sending: bool = False
+    ) -> None:
+        """urlを開く。bodyがあればPOSTする。sendingは、フォームの送信であることを表す。"""
         # 番号が変わることで、先に始めた取得の結果は無視される
         self._request_id += 1
+        if body is not None:
+            self._posting = True
+            self._post_request_id = self._request_id
         self._navigation = navigation
         self._pending_link_digit = None
         self._address_at_request = self.query_one("#address", Input).value
         self._address_focused_while_loading = False
         self._address_focused_at_load = self._address_has_focus()
-        self._show_status(f"取得中: {url}")
+        self._show_status(f"{'送信中' if sending else '取得中'}: {url}")
         # Textualのスレッドワーカーは終了時に通信の完了を待つため、
         # すぐに終了できるデーモンスレッドを使う
-        threading.Thread(target=self._fetch, args=(self._request_id, url), daemon=True).start()
+        threading.Thread(
+            target=self._fetch, args=(self._request_id, url, body), daemon=True
+        ).start()
 
     def _address_has_focus(self) -> bool:
         return self.focused is not None and self.focused.id == "address"
 
-    def _fetch(self, request_id: int, url: str) -> None:
+    def _fetch(self, request_id: int, url: str, body: bytes | None = None) -> None:
         """別スレッドで動く。画面には触れず、結果をメッセージで送る。"""
         result: Page | str
         try:
-            result = self._fetcher(url)
+            result = self._fetcher(url) if body is None else self._poster(url, body)
         except FetchError as error:
             result = str(error)
         except Exception as error:  # 想定外でも「取得中」のまま止まらないようにする
@@ -1140,6 +1471,10 @@ class MiniBrowser(App[None]):
             pass  # アプリが先に終了した
 
     def on_mini_browser_fetch_finished(self, message: FetchFinished) -> None:
+        if message.request_id == self._post_request_id:
+            # POSTのスレッドが終わった。結果を画面に使わない場合も、次の送信を受け付ける
+            self._posting = False
+            self._post_request_id = None
         if message.request_id != self._request_id:
             return
         if isinstance(message.result, str):
@@ -1148,8 +1483,11 @@ class MiniBrowser(App[None]):
 
         page = message.result
         self._pending_link_digit = None  # 取得中に打った1桁目は、新しいページに持ち越さない
+        if self._editing is not None:
+            self.action_focus_body()  # 編集中の欄は、別のページのものになる
         self.history.commit(self._navigation, page.url)
         self.page = page
+        self._form_overrides = {}
         self._images = {}
         self._requested_images = set()
         self._show_view(page.main or page)
@@ -1217,7 +1555,7 @@ class MiniBrowser(App[None]):
         top = round(self.query_one("#body", VerticalScroll).scroll_y)
         block = page_view.block_at(top) if top > 0 else None
         offset = top - page_view.line_of(block) if block is not None else 0
-        page_view.show(self.view, self._images)
+        page_view.show(self.view, self._images, self._form_values())
         if block is not None and page_view.line_of(block) + offset != top:
             self.call_after_refresh(self._scroll_to_block, self.view, block, offset)
 
@@ -1226,7 +1564,7 @@ class MiniBrowser(App[None]):
     def _show_view(self, view: Page) -> None:
         """表示する範囲を切り替え、先頭に移動する。"""
         self.view = view
-        self.query_one(PageView).show(view, self._images)
+        self.query_one(PageView).show(view, self._images, self._form_values())
         self._load_images()
         self._show_mode()
         self.query_one("#body", VerticalScroll).scroll_home(animate=False)
