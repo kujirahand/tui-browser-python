@@ -587,7 +587,7 @@ async def test_open_url_and_styles(app):
 async def test_type_number_right_after_load(app):
     async with app.run_test() as pilot:
         await visit(pilot, A)
-        await pilot.press("1", "enter")  # 本文にフォーカスがあっても、番号を打てる
+        await pilot.press("0", "1")  # 本文にフォーカスがあっても、番号を打てる
         await wait_until(pilot, lambda: app.page.url == B)
         assert app.history.urls == (A, B)
 
@@ -780,15 +780,84 @@ async def test_vi_keys_are_typed_in_address(app):
         assert app.query_one("#body").scroll_y == 1
 
 
-async def test_type_long_number_from_body(app):
+async def test_type_long_number_from_body(app, web):
     async with app.run_test() as pilot:
         await visit(pilot, A)
-        await pilot.press("9", "8")
-        assert app.query_one("#address", Input).value == "98"
-        await pilot.press("escape", "x")
+        await pilot.press("9", "8")  # 2桁で、入力欄に送らずにリンク98を開こうとする
         await pilot.pause()
-        assert app.query_one("#address", Input).value == "98"
+        assert "その番号のリンクはありません" in status(app)
+        assert app.query_one("#address", Input).value == A
+        assert app.focused.id == "body"
+        await pilot.press("x")
+        await pilot.pause()
+        assert app.query_one("#address", Input).value == A
         assert "Ctrl+L" in status(app)
+        assert web.requests == [A]
+
+
+async def test_one_digit_waits_for_second(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press("0")
+        await pilot.pause()
+        assert "リンク番号: 0" in status(app)
+        assert not app.query_one("#status").has_class("error")
+        assert web.requests == [A]
+        assert app.query_one("#address", Input).value == A
+        await pilot.press("1")
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_other_key_discards_first_digit(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press("9", "j")  # 9は破棄される
+        await pilot.press("0")  # 「90」ではなく、新しい1桁目
+        await pilot.pause()
+        assert "リンク番号: 0" in status(app)
+        assert web.requests == [A]
+        await pilot.press("1")
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_other_key_clears_digit_status(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press("0")
+        await pilot.pause()
+        assert "リンク番号: 0" in status(app)
+        await pilot.press("j")
+        await pilot.pause()
+        assert "リンク番号" not in status(app)
+        assert "リンク3件" in status(app)
+
+
+async def test_digit_typed_while_loading_is_not_carried_over(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        web.gates[B] = threading.Event()
+        await pilot.press("0", "1")
+        await wait_until(pilot, lambda: B in web.requests)
+        await pilot.press("0")  # 取得中に打った1桁目
+        web.gates[B].set()
+        await wait_until(pilot, lambda: app.page.url == B)
+        await pilot.press("1")  # 「01」ではなく、新しい1桁目
+        await pilot.pause()
+        assert "リンク番号: 1" in status(app)
+        assert web.requests == [A, B]
+
+
+async def test_same_page_link_click_discards_first_digit(app, web):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, LONG)
+        await pilot.press("0")
+        # 「[01]B [02]節へ」の、節へをクリックする
+        await pilot.click(PageView, offset=(8, 2))
+        await wait_until(pilot, lambda: top_line(app) == "## 節")
+        await pilot.press("1")  # 「01」ではなく、新しい1桁目
+        await pilot.pause()
+        assert "リンク番号: 1" in status(app)
+        assert web.requests == [LONG]
 
 
 def command_line_visible(app):
@@ -919,16 +988,16 @@ def key(name):
 async def test_number_and_enter_at_once(app):
     async with app.run_test() as pilot:
         await visit(pilot, A)
-        send_at_once(app, key("1"), key("enter"))
+        send_at_once(app, key("0"), key("1"))
         await wait_until(pilot, lambda: app.page.url == B)
 
 
 async def test_long_number_and_enter_at_once(app, web):
     async with app.run_test() as pilot:
         await visit(pilot, A)
-        send_at_once(app, *map(key, "9876"), key("enter"))
-        await wait_until(pilot, lambda: "リンクはありません" in status(app))
-        assert app.query_one("#address", Input).value == "9876"
+        send_at_once(app, key("9"), key("8"))
+        await wait_until(pilot, lambda: "その番号のリンクはありません" in status(app))
+        assert app.query_one("#address", Input).value == A
         assert web.requests == [A]
 
 
@@ -952,7 +1021,7 @@ async def test_escape_and_vi_key_at_once(app):
 async def test_vi_keys_after_same_page_link(app):
     async with app.run_test(size=(60, 20)) as pilot:
         await visit(pilot, LONG)
-        await pilot.press("2", "enter")
+        await pilot.press("0", "2")
         await wait_until(pilot, lambda: top_line(app) == "## 節")
         await pilot.press("k")
         await pilot.pause()
@@ -1003,7 +1072,7 @@ def top_line(app):
 
 
 async def test_toggle_view_renumbers_links(app, web):
-    # [本文のみ]は、最下行の状態の表示と並んで見える
+    # [本文のみ]は、下部バーのボタンの右に見える
     async with app.run_test(size=(100, 20)) as pilot:
         await visit(pilot, LONG)
         assert "本文のみ" in mode(app)
@@ -1802,17 +1871,17 @@ BAR_LABELS = ["[●] 再読込", "[←] 戻る", "[→] 進む", "[i] URL/検索
 
 @pytest.mark.parametrize("width", [80, 60])
 async def test_bottom_bar_fits_terminal_width(app, width):
-    # 80桁では1行に、60桁では2行に分けて、すべてのボタンが見える
+    # 下部バーは常に1行。80桁ではすべてのボタンと表示範囲が見える。
+    # 狭いときは右側(状態の表示)が省略されるので、60桁ではボタンが見えることまでは求めない
     async with app.run_test(size=(width, 20)) as pilot:
         await visit(pilot, A)
         await pilot.pause()
-        lines = screen_lines(app)
-        for label in BAR_LABELS:
-            assert any(label in line for line in lines), label
-        bar_rows = 1 if width >= 80 else 2
-        assert app.query_one("#bar").size.height == bar_rows
-        # 表示範囲は、最下行に状態の表示と並べる
-        assert any(mode(app).strip() in line and status(app) in line for line in lines)
+        assert app.query_one("#bar").size.height == 1
+        if width >= 80:
+            lines = screen_lines(app)
+            for label in BAR_LABELS:
+                assert any(label in line for line in lines), label
+            assert any(mode(app).strip() in line for line in lines)
 
 
 async def test_nav_buttons_back_reload_forward(app, web):
@@ -1900,5 +1969,5 @@ async def test_link_numbers_have_two_digits(app):
         await visit(pilot, A)
         lines = app.query_one(PageView).content.plain.split("\n")
         assert "前 [01]Bへ [02]中 [03]無" in lines
-        await pilot.press("0", "1", "enter")  # 「01」でも「1」でも同じリンク
+        await pilot.press("0", "1")  # 2桁打った時点で、Enterなしで移動する
         await wait_until(pilot, lambda: app.page.url == B)
