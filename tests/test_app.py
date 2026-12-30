@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import ssl
 import sys
 import threading
@@ -207,7 +208,7 @@ def test_wrap_line():
     assert wrapped("あいうえお", 4) == ["あい", "うえ", "お"]
     assert wrapped("あいう。え", 6) == ["あい", "う。え"]  # 行頭に句点を置かない
     # 空白の後の日本語リンクも、同じ行から続ける
-    assert wrapped("詳細は [1]日本語の説明", 14) == ["詳細は [1]日本", "語の説明"]
+    assert wrapped("詳細は [01]日本語の説明", 14) == ["詳細は [01]日", "本語の説明"]
 
 
 def test_wrap_line_always_fits_and_keeps_text():
@@ -250,8 +251,12 @@ async def test_heading_backgrounds(monkeypatch):
             [strip] = [s for s in strips if s.text.strip().startswith(level + " ")]
             segment = next(s for s in strip if name in s.text)
             assert segment.style.bgcolor.triplet.hex == color
-            # 見出しの中のリンクも、見出しと同じ文字色にする
-            texts = {s.style.color.triplet.hex for s in strip if s.text.strip(" #") and s.style.bold}
+            # 見出しの中のリンクも、見出しと同じ文字色にする(番号バッジ[NN]は白文字なので除く)
+            texts = {
+                s.style.color.triplet.hex
+                for s in strip
+                if s.text.strip(" #") and s.style.bold and not re.fullmatch(r"\[\d+\]", s.text.strip())
+            }
             assert texts == {"#000000" if level == "#" else "#ffffff"}
             # 文字の後ろの余白にも、同じ背景色が付く
             assert sum(s.cell_length for s in strip if s.style.bgcolor.triplet.hex == color) > 30
@@ -268,12 +273,67 @@ def link_styles(html):
 
 
 def test_valid_link_is_blue_and_underlined():
-    [(text, color, underline)] = link_styles("<p><a href=/x>リンク</a></p>")
-    assert text == "[1]リンク"
+    [_, (text, color, underline)] = link_styles("<p><a href=/x>リンク</a></p>")
+    assert text == "リンク"
     assert color.rgb == (0, 0, 255)
     assert color.ansi == 12  # 端末パレットの明るい青
     assert underline is True
-    assert rendered("<a href=/x>リンク</a>", 20) == ["[1]リンク"]
+    assert rendered("<a href=/x>リンク</a>", 20) == ["[01]リンク"]
+
+
+def test_link_number_is_yellow_badge():
+    page = parse_html("<p><a href=/x>リンク</a></p>", "https://a.example/")
+    content = render_spans(page.blocks[0].spans)
+    badge, body = content.spans
+    assert content.plain[badge.start : badge.end] == "[01]"
+    assert badge.style.background.hex == "#FFFF00"
+    assert badge.style.foreground.hex == "#FFFFFF"
+    assert badge.style.bold is True
+    assert not badge.style.underline
+    assert badge.style.meta["@click"] == "app.open_link(1)"
+    assert content.plain[body.start : body.end] == "リンク"
+    assert body.style.background is None
+    assert body.style.foreground.ansi == 12
+    assert body.style.underline is True
+    assert body.style.meta["@click"] == "app.open_link(1)"
+
+
+def test_badge_only_on_real_link_number():
+    # 本文中の「[01]」や、リンク番号と違う接頭辞にはバッジを付けない
+    page = parse_html("<p>[01]本文 <a href=/x>[02]だよ</a></p>", "https://a.example/")
+    content = render_spans(page.blocks[0].spans)
+    assert [s for s in content.spans if s.style.background is not None] == [
+        s for s in content.spans if content.plain[s.start : s.end] == "[01]" and s.style.bold
+    ]  # 番号「[01]」のバッジ1つだけ
+    assert all(content.plain[s.start : s.end] != "[02]" for s in content.spans)
+
+
+def test_link_number_badge_in_heading_and_image():
+    page = parse_html("<h1><a href=/x>見出し</a></h1>", "https://a.example/")
+    heading = Style(foreground=Color.parse("#000000"), background=Color.parse("#ff9800"))
+    badge, body = render_spans(page.blocks[0].spans, heading).spans
+    assert badge.style.background.hex == "#FFFF00"
+    assert body.style.background.hex == "#FF9800"
+    page = parse_html("<p><a href=/x><img src=a.png alt=猫></a></p>", "https://a.example/")
+    content = render_spans(page.blocks[0].spans)
+    badge = content.spans[0]
+    assert content.plain[badge.start : badge.end] == "[01]"
+    assert badge.style.background.hex == "#FFFF00"
+
+
+def test_badge_only_on_first_block_of_link():
+    # リンクが複数のブロックにまたがり、後ろの本文が偶然「[01]」で始まる場合
+    page = parse_html('<a href="/x"><h2>題</h2><p>[01]文</p></a>', "https://a.example/")
+    first = page.blocks[1].spans[0]
+    assert (first.text, first.link) == ("[01]文", 1)
+    content, _, _ = layout_page(page, 40)
+    badges = [
+        (s.start, content.plain[s.start : s.end])
+        for s in content.spans
+        if s.style.background is not None and s.style.background.hex == "#FFFF00"
+    ]
+    assert badges == [(content.plain.index("[01]"), "[01]")]  # 見出しの番号だけ
+    assert "[01]文" in content.plain.split("\n")
 
 
 def test_link_keeps_bold_style():
@@ -318,19 +378,19 @@ TABLE = (
 
 
 def test_render_table_aligned_at_exact_width():
-    # 列の幅は「りんご」の6桁と「[1]a」の4桁、区切りの3桁
-    assert rendered(TABLE, 13) == [
-        "名前   │ 値  ",
-        "───────┼─────",
-        "りんご │ [1]a",
-        "       │ bb  ",
-        "合計         ",
+    # 列の幅は「りんご」の6桁と「[01]a」の5桁、区切りの3桁
+    assert rendered(TABLE, 14) == [
+        "名前   │ 値   ",
+        "───────┼──────",
+        "りんご │ [01]a",
+        "       │ bb   ",
+        "合計          ",
     ]
 
 
 def test_render_table_as_records_when_too_wide():
     assert rendered(TABLE, 12) == [
-        "名前: りんご", "値: [1]a", "", "名前: りんご", "値: bb", "", "合計",
+        "名前: りんご", "値: [01]a", "", "名前: りんご", "値: bb", "", "合計",
     ]  # fmt: skip
 
 
@@ -339,7 +399,7 @@ def test_wide_table_without_heading_becomes_prose():
         "<table><tr><td rowspan=2>1.<td><a href=/x>あああああ</a><td>いいい"
         "<tr><td colspan=2>うううううう</table>"
     )
-    assert rendered(html, 12) == ["1. [1]あああ", "ああ いいい", "", "うううううう"]
+    assert rendered(html, 13) == ["1. [01]あああ", "ああ いいい", "", "うううううう"]
     # 幅に収まるときは、見出しがなくても列をそろえる
     assert rendered("<table><tr><td>あ<td>い<tr><td>う<td>え</table>", 12) == ["あ │ い", "う │ え"]
 
@@ -367,7 +427,7 @@ def test_wide_table_heading_decides_format(html, expected):
 
 def test_records_use_row_header_as_name():
     html = "<table><tr><th colspan=2>情報<tr><th>開発者<td><a href=/x>財団</a><tr><th>年<td>1991</table>"
-    assert rendered(html, 13) == ["情報", "", "開発者: [1]財", "  団", "", "年: 1991"]
+    assert rendered(html, 14) == ["情報", "", "開発者: [01]財", "  団", "", "年: 1991"]
 
 
 def test_records_title_row_before_column_names():
@@ -400,13 +460,15 @@ def test_every_line_fits_in_width():
 
 def test_wrap_keeps_link_ranges():
     html = '<p>ab <a href="x">cdefgh ij</a> kl<br><a href="y">mn</a></p>'
-    content = render_page(parse_html(html, "https://a.example/"), 6)
+    content = render_page(parse_html(html, "https://a.example/"), 7)
     links = [(content.plain[s.start : s.end], s.style.meta["@click"]) for s in content.spans]
-    assert content.plain.split("\n") == ["ab", "[1]cde", "fgh ij", "kl", "[2]mn"]
+    assert content.plain.split("\n") == ["ab", "[01]cde", "fgh ij", "kl", "[02]mn"]
     assert links == [
-        ("[1]cde", "app.open_link(1)"),
+        ("[01]", "app.open_link(1)"),
+        ("cde", "app.open_link(1)"),
         ("fgh ij", "app.open_link(1)"),
-        ("[2]mn", "app.open_link(2)"),
+        ("[02]", "app.open_link(2)"),
+        ("mn", "app.open_link(2)"),
     ]
 
 
@@ -495,10 +557,10 @@ async def test_open_url_and_styles(app):
         await visit(pilot, A)
         assert app.history.urls == (A,)
         assert status(app) == "A — リンク3件"
-        assert any("前 [1]Bへ [2]中 [3]無" in line for line in screen_lines(app))
+        assert any("前 [01]Bへ [02]中 [03]無" in line for line in screen_lines(app))
         segments = [s for strip in app.screen._compositor.render_strips() for s in strip]
         assert next(s for s in segments if "見出し" in s.text).style.bold
-        assert next(s for s in segments if "[1]Bへ" in s.text).style.underline
+        assert next(s for s in segments if "Bへ" in s.text).style.underline
 
 
 async def test_type_number_right_after_load(app):
@@ -512,7 +574,7 @@ async def test_type_number_right_after_load(app):
 async def test_click_link(app):
     async with app.run_test(size=(60, 20)) as pilot:
         await visit(pilot, A)
-        # 「前 [1]Bへ」は見出しと空行の次の行。前(2桁)と空白の後から
+        # 「前 [01]Bへ」は見出しと空行の次の行。前(2桁)と空白の後から
         await pilot.click(PageView, offset=(4, 2))
         await wait_until(pilot, lambda: app.page.url == B)
         assert app.focused.id == "body"
@@ -631,9 +693,9 @@ async def test_scroll_and_rewrap(app):
         assert body.scroll_y > 0
         await visit(pilot, A)
         assert body.scroll_y == 0
-        await pilot.resize_terminal(20, 20)
+        await pilot.resize_terminal(22, 20)
         await pilot.pause()
-        assert "前 [1]Bへ [2]中" in app.query_one(PageView).content.plain.split("\n")
+        assert "前 [01]Bへ [02]中" in app.query_one(PageView).content.plain.split("\n")
 
 
 async def test_vi_keys_scroll_body(app):
@@ -673,7 +735,7 @@ async def test_clicking_address_while_loading_keeps_focus(app, web):
         web.gates[B] = threading.Event()
         await pilot.click(PageView, offset=(4, 2))
         await wait_until(pilot, lambda: B in web.requests)
-        await pilot.click("#address")
+        await pilot.click("#nav-address")  # 入力欄は隠れているので、下部バーのボタンで開く
         assert isinstance(app.focused, Input)
         web.gates[B].set()
         await wait_until(pilot, lambda: app.page.url == B)
@@ -920,7 +982,8 @@ def top_line(app):
 
 
 async def test_toggle_view_renumbers_links(app, web):
-    async with app.run_test(size=(60, 20)) as pilot:
+    # [本文のみ]は、最下行の状態の表示と並んで見える
+    async with app.run_test(size=(100, 20)) as pilot:
         await visit(pilot, LONG)
         assert "本文のみ" in mode(app)
         assert top_line(app) == "# 題名"
@@ -929,7 +992,7 @@ async def test_toggle_view_renumbers_links(app, web):
         await pilot.press("ctrl+t")
         await pilot.pause()
         assert "ページ全体" in mode(app)
-        assert top_line(app) == "[1]C"
+        assert top_line(app) == "[01]C"
         assert "リンク4件" in status(app)
 
         await pilot.press("ctrl+t")
@@ -972,7 +1035,7 @@ async def test_same_page_link_scrolls(app, web):
         assert "本文のみ" in mode(app)
         # 本文の外が移動先なら、ページ全体に切り替える
         await enter(pilot, "3")
-        await wait_until(pilot, lambda: top_line(app) == "[1]C")
+        await wait_until(pilot, lambda: top_line(app) == "[01]C")
         assert "ページ全体" in mode(app)
         assert web.requests == [LONG]
         assert app.history.urls == (LONG,)
@@ -1329,3 +1392,173 @@ async def test_toggle_off_stops_image_fetching(image_app, images):
         await image_app.run_action("toggle_images")
         await wait_until(pilot, lambda: len(image_app.query(".image")) == 8)
         assert len(images.requests) == 8
+
+
+# --- 画面のレイアウト: 上部バー、下部バー、コマンド候補 ------------------------
+
+
+def header(app):
+    return str(app.query_one("#header", Static).content)
+
+
+async def test_header_shows_title_and_url(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        assert header(app) == "Mini Browser | URLを入力してください"
+        await visit(pilot, A)
+        assert header(app) == f"A | {A}"
+        assert status(app) == "A — リンク3件"  # 状態の表示は変わらない
+        assert any(f"A | {A}" in line for line in screen_lines(app))
+
+
+async def test_header_without_title(web):
+    SITE[B + "x"] = "<p>題なし</p>"
+    app = MiniBrowser(fetcher=web)
+    async with app.run_test() as pilot:
+        await visit(pilot, B + "x")
+        assert header(app) == f"(無題) | {B}x"
+
+
+async def test_bottom_bar_has_buttons(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await pilot.pause()
+        labels = [str(button.content) for button in app.query("#bar NavButton")]
+        assert labels == [
+            "[●] 再読込", "[←] 戻る", "[→] 進む", "[i] URL/検索語句入力", "[:] コマンド", "[q] 終了",
+        ]  # fmt: skip
+        assert not app.query("Footer")
+
+
+async def test_address_line_is_shown_only_when_needed(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        assert app.query_one("#address-line").display  # 起動直後は入力欄を出す
+        await visit(pilot, A)
+        assert app.focused.id == "body"
+        assert not app.query_one("#address-line").display
+        await pilot.press("ctrl+l")
+        assert app.query_one("#address-line").display
+        assert app.focused.id == "address"
+        await pilot.press("escape")
+        assert not app.query_one("#address-line").display
+
+
+async def test_escape_before_first_page_keeps_address(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await pilot.press("escape")  # 本文はまだフォーカスを受け取れない
+        assert app.query_one("#address-line").display
+        assert app.focused is not None and app.focused.id == "address"
+        # コマンドモードをEscで抜けたときも、入力欄に戻る
+        await pilot.click("#nav-command")
+        assert app.focused.id == "command"
+        await pilot.press("escape")
+        assert not command_line_visible(app)
+        assert app.query_one("#address-line").display
+        assert app.focused is not None and app.focused.id == "address"
+        await pilot.press(*"ab")
+        assert app.query_one("#address", Input).value == "ab"
+
+
+BAR_LABELS = ["[●] 再読込", "[←] 戻る", "[→] 進む", "[i] URL/検索語句入力", "[:] コマンド", "[q] 終了"]
+
+
+@pytest.mark.parametrize("width", [80, 60])
+async def test_bottom_bar_fits_terminal_width(app, width):
+    # 80桁では1行に、60桁では2行に分けて、すべてのボタンが見える
+    async with app.run_test(size=(width, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.pause()
+        lines = screen_lines(app)
+        for label in BAR_LABELS:
+            assert any(label in line for line in lines), label
+        bar_rows = 1 if width >= 80 else 2
+        assert app.query_one("#bar").size.height == bar_rows
+        # 表示範囲は、最下行に状態の表示と並べる
+        assert any(mode(app).strip() in line and status(app) in line for line in lines)
+
+
+async def test_nav_buttons_back_reload_forward(app, web):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        await visit(pilot, B)
+        await pilot.click("#nav-back")
+        await wait_until(pilot, lambda: app.page.url == A)
+        await pilot.click("#nav-forward")
+        await wait_until(pilot, lambda: app.page.url == B)
+        count = len(web.requests)
+        await pilot.click("#nav-reload")
+        await wait_until(pilot, lambda: len(web.requests) == count + 1)
+
+
+async def test_nav_address_button_opens_address_line(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.click("#nav-address")
+        assert app.query_one("#address-line").display
+        assert app.focused.id == "address"
+
+
+async def test_nav_command_button_opens_command_line(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.click("#nav-command")
+        assert app.focused.id == "command"
+        assert command_line_visible(app)
+        assert command_help_visible(app)
+
+
+async def test_nav_quit_button_exits(app, monkeypatch):
+    exits = []
+    monkeypatch.setattr(app, "exit", lambda *args, **kwargs: exits.append(1))
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.click("#nav-quit")
+        await pilot.pause()
+        assert exits == [1]
+
+
+def command_help_visible(app):
+    return app.query_one("#command-help").display
+
+
+async def test_command_chips_are_shown_in_command_mode(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        assert not command_help_visible(app)
+        await pilot.press(":")
+        assert command_help_visible(app)
+        labels = [str(chip.content) for chip in app.query("#command-help NavButton")]
+        assert labels == ["[back]", "[forward]", "[reload]", "[toggle]", "[open]", "[q]"]
+        await pilot.press("escape")
+        assert not command_help_visible(app)
+
+
+async def test_clicking_command_chip_runs_command(app, web):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        await visit(pilot, B)
+        await pilot.press(":")
+        await pilot.click("#chip-back")
+        await wait_until(pilot, lambda: app.page.url == A)
+        assert not command_line_visible(app)
+        assert not command_help_visible(app)
+        assert app.focused.id == "body"
+
+
+async def test_clicking_open_chip_keeps_command_input(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.press(":")
+        await pilot.click("#chip-open")
+        assert app.focused.id == "command"
+        assert command_line_visible(app)
+        assert app.query_one("#command", Input).value == "open "
+        await pilot.press(*B, "enter")
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_link_numbers_have_two_digits(app):
+    async with app.run_test(size=(100, 20)) as pilot:
+        await visit(pilot, A)
+        lines = app.query_one(PageView).content.plain.split("\n")
+        assert "前 [01]Bへ [02]中 [03]無" in lines
+        await pilot.press("0", "1", "enter")  # 「01」でも「1」でも同じリンク
+        await wait_until(pilot, lambda: app.page.url == B)

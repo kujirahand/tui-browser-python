@@ -204,7 +204,7 @@ def test_link_stays_inside_sentence():
     page = parse_html('<p>詳しくは<a href="a.html">説明</a>を\n 読む。<a href="/b">次</a></p>', BASE)
     assert len(page.blocks) == 1
     assert page.blocks[0].spans == (
-        Span("詳しくは"), Span("[1]説明", 1), Span("を 読む。"), Span("[2]次", 2),
+        Span("詳しくは"), Span("[01]説明", 1), Span("を 読む。"), Span("[02]次", 2),
     )  # fmt: skip
     assert page.links == ("https://example.com/dir/a.html", "https://example.com/b")
     assert page.link_url(2) == "https://example.com/b"
@@ -218,15 +218,15 @@ def test_link_edge_cases():
         '<a href="mailto:a@example.com">メール</a> <a href="javascript:x()">JS</a> '
         '<a name="n">印</a> <a href="/empty"></a><a href="/ok">可</a>'
     )
-    assert texts(html) == ["メール JS 印 [1]可"]
-    assert texts('a<a href="/x"> b</a>') == ["a [1]b"]
-    assert texts('<a href="/x">一<a href="/y">二') == ["[1]一[2]二"]
-    assert texts('<a href="/x" aria-label="検索"></a>') == ["[1]検索"]
+    assert texts(html) == ["メール JS 印 [01]可"]
+    assert texts('a<a href="/x"> b</a>') == ["a [01]b"]
+    assert texts('<a href="/x">一<a href="/y">二') == ["[01]一[02]二"]
+    assert texts('<a href="/x" aria-label="検索"></a>') == ["[01]検索"]
 
 
 def test_link_containing_blocks_has_one_number():
     page = parse_html('<a href="/x"><h2>題</h2><p>文</p></a>後', BASE)
-    assert [b.spans for b in page.blocks] == [(Span("[1]題", 1),), (Span("文", 1),), (Span("後"),)]
+    assert [b.spans for b in page.blocks] == [(Span("[01]題", 1),), (Span("文", 1),), (Span("後"),)]
 
 
 def test_blocks_and_kinds():
@@ -262,8 +262,8 @@ def test_images():
     assert texts('<p>前<img alt="青い 空">後</p>') == ["前[画像: 青い 空]後"]
     assert texts('<img src="a.png">') == ["[画像]"]
     assert texts('a<img alt="">b') == ["ab"]
-    assert texts('<a href="/x"><img alt="家"></a>') == ["[1][画像: 家]"]
-    assert texts('<a href="/x"><img alt=""></a>') == ["[1][画像]"]
+    assert texts('<a href="/x"><img alt="家"></a>') == ["[01][画像: 家]"]
+    assert texts('<a href="/x"><img alt=""></a>') == ["[01][画像]"]
 
 
 def test_base_href():
@@ -350,8 +350,8 @@ def test_non_content_is_removed_but_header_headings_stay():
 
 def test_links_are_renumbered_in_each_view():
     page = parse_html('<nav><a href="/m">M</a></nav><main><a href="/x">X</a></main>', BASE)
-    assert [b.text for b in page.blocks] == ["[1]M", "[2]X"]
-    assert [b.text for b in page.main.blocks] == ["[1]X"]
+    assert [b.text for b in page.blocks] == ["[01]M", "[02]X"]
+    assert [b.text for b in page.main.blocks] == ["[01]X"]
     assert page.main.links == ("https://example.com/x",)
 
 
@@ -399,13 +399,13 @@ def test_nested_lists_and_quotes():
 def test_pre_with_markup_stays_one_block():
     html = "<pre><div>a  <b>b</b></div><div>  c</div>\n\n<a href=/x>d</a></pre>"
     [block] = parse_html(html, BASE).blocks
-    assert block.text == "a  b\n  c\n\n\n[1]d"
+    assert block.text == "a  b\n  c\n\n\n[01]d"
 
 
 def test_misnested_tags_keep_structure():
     # 装飾の</b>で、中のdivやmainまで閉じない
     assert main_texts("<main><b><div>一</b>二</div>三</main>外") == ["一二", "三"]
-    assert texts("<a href=/x><h2>題</a></h2>文") == ["[1]題", "文"]
+    assert texts("<a href=/x><h2>題</a></h2>文") == ["[01]題", "文"]
 
 
 # 表
@@ -421,7 +421,7 @@ def test_table_cells_and_header():
         "<table><thead><tr><th>名<th>値<tbody><tr><td><p>a</p><p>b</p><td><a href=/x>c</a><br>d</table>"
     )
     assert table.header_rows == 1
-    assert [[c.text for c in row] for row in table.rows] == [["名", "値"], ["a b", "[1]c d"]]
+    assert [[c.text for c in row] for row in table.rows] == [["名", "値"], ["a b", "[01]c d"]]
 
 
 def test_table_spans():
@@ -498,7 +498,7 @@ def test_images_keep_url_and_link():
     a = "https://example.com/dir/a.png"
     assert block.spans == (
         Span("前"),
-        Span("[1][画像: 家]", 1, a),
+        Span("[01][画像: 家]", 1, a),
         Span("後", 1),
         Span("[画像]", None, a),
     )
