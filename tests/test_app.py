@@ -28,6 +28,7 @@ from tui_browser.app import (
     detect_image_support,
     fetch_image,
     fetch_page,
+    fetch_page_post,
     layout_page,
     render_page,
     render_spans,
@@ -100,6 +101,17 @@ class Handler(BaseHTTPRequestHandler):
             case _:
                 self.reply(b"none", status=404)
 
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        match self.path:
+            case "/echo":
+                content_type = self.headers.get("Content-Type", "")
+                self.reply(b"<p>" + content_type.encode() + b" " + body + b"</p>")
+            case "/post-redirect":
+                self.reply(status=303, Location="/dir/final")
+            case _:
+                self.reply(b"none", status=404)
+
 
 @pytest.fixture(scope="module")
 def server():
@@ -126,6 +138,15 @@ def test_fetch_uses_final_url_after_redirect(server):
     page = fetch_page(server + "/redirect")
     assert page.url == server + "/dir/final"
     assert page.links == (server + "/dir/next",)
+
+
+def test_fetch_page_post(server):
+    page = fetch_page_post(server + "/echo", b"q=%E7%8C%AB&n=1")
+    assert page.blocks[0].text == "application/x-www-form-urlencoded q=%E7%8C%AB&n=1"
+    # 303で移った先はGETで取得する
+    assert fetch_page_post(server + "/post-redirect", b"x=1").url == server + "/dir/final"
+    with pytest.raises(FetchError, match="404"):
+        fetch_page_post(server + "/sjis", b"")
 
 
 def test_fetch_keeps_fragment(server):
@@ -1329,3 +1350,319 @@ async def test_toggle_off_stops_image_fetching(image_app, images):
         await image_app.run_action("toggle_images")
         await wait_until(pilot, lambda: len(image_app.query(".image")) == 8)
         assert len(images.requests) == 8
+
+
+# --- フォーム ---------------------------------------------------------------
+
+FORM = "https://site.example/form"
+FOUND = "https://site.example/find?q=%E7%8C%AB&c=on&s=%E4%BA%8C"
+SITE[FORM] = (
+    '<title>F</title><nav><a href="a">A</a></nav><main>'
+    '<form action="/find"><p><input name=q> <input type=checkbox name=c>'
+    " <select name=s><option>一<option disabled>無<option>二</select>"
+    " <input type=submit value=探す></p></form>"
+    '<form action="/post" method=post><p><input type=hidden name=h value=1>'
+    "<textarea name=t></textarea> <input type=radio name=r value=x checked>"
+    " <input type=radio name=r value=y></p></form></main>"
+)
+SITE[FOUND] = "<title>結果</title><p>見つかりました</p>"
+
+
+class FakePoster:
+    def __init__(self):
+        self.requests = []
+        self.gate = None  # 応答を許すまで待つEvent
+
+    def __call__(self, url, body):
+        self.requests.append((url, body))
+        if self.gate is not None:
+            self.gate.wait(5)
+        return parse_html("<title>送信済み</title><p>受け付けました</p>", url)
+
+
+@pytest.fixture
+def poster():
+    fake = FakePoster()
+    yield fake
+    if fake.gate is not None:
+        fake.gate.set()
+
+
+@pytest.fixture
+def form_app(web, poster):
+    return MiniBrowser(fetcher=web, poster=poster)
+
+
+def body_lines(app):
+    return str(app.query_one(PageView).content).split("\n")
+
+
+async def click_field(pilot, label):
+    """表示中の欄を、その表示文字列の先頭でクリックする。"""
+    for y, line in enumerate(body_lines(pilot.app)):
+        if label in line:
+            await pilot.click(PageView, offset=(cell_len(line[: line.index(label)]) + 1, y))
+            await pilot.pause()
+            return
+    raise AssertionError(f"{label}が表示されていません: {body_lines(pilot.app)}")
+
+
+def form_line_visible(app):
+    return app.query_one("#form-line").display
+
+
+def test_form_fields_are_underlined_without_color():
+    content = render_spans(parse_html(SITE[FORM], FORM).main.blocks[0].spans)
+    [style] = [s.style for s in content.spans if "[F1]" in content.plain[s.start : s.end]]
+    assert style.underline
+    assert style.foreground is None
+    assert style.meta["@click"] == "app.form_field(1)"
+
+
+async def test_edit_text_field(form_app):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        assert body_lines(form_app)[0] == "[F1]q: ____ [F2][ ] c [F3]s: 一 [F4][探す]"
+        assert not form_line_visible(form_app)
+        await click_field(pilot, "[F1]")
+        assert form_line_visible(form_app)
+        assert form_app.focused.id == "form-input"
+        await pilot.press(*"neko", "enter")
+        assert not form_line_visible(form_app)
+        assert form_app.focused.id == "body"
+        assert body_lines(form_app)[0].startswith("[F1]q: neko [F2]")
+
+        await click_field(pilot, "[F1]")
+        assert form_app.query_one("#form-input", Input).value == "neko"  # 今の値で始まる
+        await pilot.press("backspace", "escape")  # Escで取り消す
+        assert not form_line_visible(form_app)
+        assert form_app.focused.id == "body"
+        assert body_lines(form_app)[0].startswith("[F1]q: neko [F2]")
+
+
+CONTROL_NAME_FORM = "https://site.example/control-name"
+SITE[CONTROL_NAME_FORM] = '<form action="/search"><p><input name="a\x1b[31mb&#10;c"></p></form>'
+
+
+async def test_form_label_removes_control_chars(form_app):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, CONTROL_NAME_FORM)
+        await click_field(pilot, "[F1]")
+        label = str(form_app.query_one("#form-label", Static).content)
+        assert "\x1b" not in label and "\n" not in label
+        assert label == "[F1]a[31mb c"
+
+
+async def test_click_checkbox_radio_and_select(form_app):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await click_field(pilot, "[F2]")
+        assert "[F2][x] c" in body_lines(form_app)[0]
+        await click_field(pilot, "[F2]")
+        assert "[F2][ ] c" in body_lines(form_app)[0]
+
+        await click_field(pilot, "[F3]")  # disabledの「無」は飛ばす
+        assert "[F3]s: 二" in body_lines(form_app)[0]
+        await click_field(pilot, "[F3]")
+        assert "[F3]s: 一" in body_lines(form_app)[0]
+
+        assert "[F6](●) r [F7](○) r" in body_lines(form_app)[2]
+        await click_field(pilot, "[F7]")
+        assert "[F6](○) r [F7](●) r" in body_lines(form_app)[2]
+
+
+async def test_click_submit_sends_get(form_app, web):
+    web.gates[FOUND] = threading.Event()
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await run_command(pilot, "fill F1 猫")
+        await click_field(pilot, "[F2]")
+        await click_field(pilot, "[F3]")
+        await click_field(pilot, "[F4]")
+        await wait_until(pilot, lambda: status(form_app) == f"送信中: {FOUND}")
+        web.gates[FOUND].set()
+        await wait_until(pilot, lambda: form_app.page.url == FOUND)
+        assert web.requests == [FORM, FOUND]
+        assert form_app.history.urls == (FORM, FOUND)
+
+
+async def test_fill_and_submit_commands_send_post(form_app, poster, web):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await run_command(pilot, "fill F5 本文 です")
+        assert status(form_app) == "[F5]に値を入れました"
+        assert "[F5]t: 本文 です" in body_lines(form_app)[2]
+        await run_command(pilot, "fill F3 二")  # selectは値か表示ラベルで選ぶ
+        assert "[F3]s: 二" in body_lines(form_app)[0]
+        await run_command(pilot, "fill 7 on")  # Fは省略できる。radioには使えない
+        assert status(form_app) == "[F7]には:fillで値を入れられません"
+
+        await run_command(pilot, "submit 2")
+        await wait_until(pilot, lambda: form_app.page.url == "https://site.example/post")
+        assert poster.requests == [
+            ("https://site.example/post", "h=1&t=%E6%9C%AC%E6%96%87+%E3%81%A7%E3%81%99&r=x".encode())
+        ]
+        assert form_app.history.urls == (FORM, "https://site.example/post")
+        assert web.requests == [FORM]
+        # 新しいページでは、入れた値は残らない
+        assert form_app._form_overrides == {}
+
+
+async def test_submit_command_without_number_sends_first_form(form_app, web):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await run_command(pilot, "submit")
+        await wait_until(pilot, lambda: len(web.requests) == 2)
+        assert web.requests[1] == "https://site.example/find?q=&s=%E4%B8%80"
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        ("submit 3", "その番号のフォームはありません"),
+        ("submit x", "フォームの番号を指定"),
+        ("fill", "欄の番号を指定"),
+        ("fill F9 x", "その番号の欄はありません"),
+        ("fill F2 x", ":fillで値を入れられません"),
+        ("fill F4 x", ":fillで値を入れられません"),
+        ("fill F3 無", "「無」という項目はありません"),  # disabledなoptionは選べない
+        ("fill F3 三", "「三」という項目はありません"),
+    ],
+)
+async def test_form_command_errors(form_app, web, poster, command, message):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await run_command(pilot, command)
+        assert message in status(form_app)
+        assert form_app.query_one("#status").has_class("error")
+        assert web.requests == [FORM]
+        assert poster.requests == []
+
+
+async def test_submit_without_form_is_error(form_app):
+    async with form_app.run_test() as pilot:
+        await visit(pilot, A)
+        await run_command(pilot, "submit")
+        assert status(form_app) == "送信できるフォームがありません"
+
+
+async def test_form_values_survive_toggle_view(form_app):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await run_command(pilot, "fill F1 abc")
+        await pilot.press("ctrl+t")
+        assert "ページ全体" in mode(form_app)
+        assert any(line.startswith("[F1]q: abc") for line in body_lines(form_app))
+        await pilot.press("ctrl+t")
+        assert body_lines(form_app)[0].startswith("[F1]q: abc")
+
+
+async def test_opening_page_closes_form_line(form_app, web):
+    web.gates[B] = threading.Event()
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, FORM)
+        await enter(pilot, B)
+        await click_field(pilot, "[F5]")  # 取得中に編集を始める
+        assert form_line_visible(form_app)
+        web.gates[B].set()
+        await wait_until(pilot, lambda: form_app.page.url == B)
+        assert not form_line_visible(form_app)
+        assert form_app.focused.id == "body"
+
+
+LOGIN = "https://site.example/login"
+SITE[LOGIN] = (
+    '<title>L</title><form action="/session" method=post><p><input name=u>'
+    " <input type=password name=p> <select name=m multiple><option selected>a<option>b</select>"
+    " <input type=submit value=入る></p></form>"
+)
+SESSION = "https://site.example/session"
+
+
+async def test_password_is_masked_in_form_line(form_app):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, LOGIN)
+        form_input = form_app.query_one("#form-input", Input)
+        await click_field(pilot, "[F2]")
+        assert form_input.password
+        await pilot.press(*"abc", "enter")
+        assert "[F2]p: ●●● " in body_lines(form_app)[0]
+        assert not form_input.password  # 閉じたら戻す
+
+        await click_field(pilot, "[F2]")
+        assert form_input.password and form_input.value == "abc"
+        await click_field(pilot, "[F1]")  # パスワードでない欄に移ると、隠さない
+        assert form_line_visible(form_app)
+        assert not form_input.password
+
+
+@pytest.mark.parametrize(
+    ("action", "message"),
+    [
+        ("fill F2 secret", "編集行"),
+        ("fill F3 a", "複数選択のセレクトは編集できません"),
+        ("click [F3]", "複数選択のセレクトは編集できません"),
+    ],
+)
+async def test_password_and_multiple_select_restrictions(form_app, poster, action, message):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, LOGIN)
+        before = body_lines(form_app)
+        kind, argument = action.split(" ", 1)
+        if kind == "click":
+            await click_field(pilot, argument)
+        else:
+            await run_command(pilot, action)
+        assert message in status(form_app)
+        assert form_app.query_one("#status").has_class("error")
+        assert body_lines(form_app) == before
+        assert form_app._form_overrides == {}
+
+
+async def test_post_is_not_sent_twice(form_app, poster):
+    poster.gate = threading.Event()
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, LOGIN)
+        await click_field(pilot, "[F4]")
+        await wait_until(pilot, lambda: len(poster.requests) == 1)
+        await click_field(pilot, "[F4]")  # 結果を待っている間は送らない
+        await run_command(pilot, "submit")
+        assert "送信中です" in status(form_app)
+        assert form_app.query_one("#status").has_class("error")
+        poster.gate.set()
+        await wait_until(pilot, lambda: form_app.page.url == SESSION)
+        assert poster.requests == [(SESSION, b"u=&p=&m=a")]
+        assert not form_app._posting
+
+
+async def test_get_navigation_keeps_post_lock(form_app, poster, web):
+    poster.gate = threading.Event()
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, LOGIN)
+        await run_command(pilot, "submit")
+        await wait_until(pilot, lambda: len(poster.requests) == 1)
+        await visit(pilot, A)  # 別のページを開いても、先のPOSTはまだ動いている
+        await pilot.press("ctrl+p")
+        await wait_until(pilot, lambda: form_app.page.url == LOGIN)
+        await run_command(pilot, "submit")
+        assert "送信中です" in status(form_app)
+        assert len(poster.requests) == 1
+        poster.gate.set()  # 先のPOSTが終われば(結果は使われなくても)、また送信できる
+        await wait_until(pilot, lambda: not form_app._posting)
+        assert form_app.page.url == LOGIN
+        await run_command(pilot, "submit")
+        await wait_until(pilot, lambda: len(poster.requests) == 2)
+
+
+BIG_FORM = "https://site.example/big"
+SITE[BIG_FORM] = '<form action="/big" method=post>' + "<input name=a>" * 501 + "</form>"
+
+
+async def test_incomplete_form_is_not_sent(form_app, poster, web):
+    async with form_app.run_test(size=(80, 20)) as pilot:
+        await visit(pilot, BIG_FORM)
+        await run_command(pilot, "submit")
+        assert "送信できません" in status(form_app)
+        assert form_app.query_one("#status").has_class("error")
+        assert poster.requests == []
+        assert web.requests == [BIG_FORM]
