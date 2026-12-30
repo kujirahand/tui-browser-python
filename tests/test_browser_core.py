@@ -18,6 +18,7 @@ from tui_browser.browser_core import (
     format_field_text,
     is_same_page_link,
     link_number_from_input,
+    meta_refresh_url,
     normalize_url,
     parse_html,
     parse_plain_text,
@@ -32,6 +33,110 @@ BASE = "https://example.com/dir/page.html"
 
 def texts(html: str) -> list[str]:
     return [block.text for block in parse_html(html, BASE).blocks]
+
+
+# meta refresh
+
+
+def refresh(content: str, attr: str = "http-equiv") -> str:
+    return f'<meta {attr}="refresh" content="{content}">'
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "0;url=/next",
+        "0; URL=/next",
+        "0 ; Url = /next",
+        "0;url='/next'",
+        "0;url=&quot;/next&quot;",
+        "0;'/next'",
+        "0;/next",
+        "  0.0 ;  url=/next  ",
+    ],
+)
+def test_meta_refresh_url_accepts_variants(content):
+    assert meta_refresh_url(refresh(content), BASE) == "https://example.com/next"
+
+
+def test_meta_refresh_url_resolves_relative_and_absolute():
+    assert meta_refresh_url(refresh("0;url=other.html"), BASE) == "https://example.com/dir/other.html"
+    assert meta_refresh_url(refresh("0;url=https://other.example/x"), BASE) == "https://other.example/x"
+
+
+def test_meta_refresh_url_http_equiv_is_case_insensitive():
+    html = '<META HTTP-EQUIV="REFRESH" CONTENT="0;URL=/next">'
+    assert meta_refresh_url(html, BASE) == "https://example.com/next"
+
+
+def test_meta_refresh_url_inside_noscript():
+    html = (
+        "<html><head></head><body>"
+        '<script>window.parent.location.replace("https://a.example/");</script>'
+        "<noscript><META http-equiv='refresh' content=\"0;URL=https://ja.wikipedia.org/wiki/X\"></noscript>"
+        "</body></html>"
+    )
+    assert meta_refresh_url(html, BASE) == "https://ja.wikipedia.org/wiki/X"
+
+
+def test_meta_refresh_url_returns_none_when_unusable():
+    assert meta_refresh_url("<p>no meta</p>", BASE) is None
+    assert meta_refresh_url(refresh("0"), BASE) is None  # url-partなし
+    assert meta_refresh_url(refresh("0;"), BASE) is None
+    assert meta_refresh_url(refresh("0;url="), BASE) is None
+    assert meta_refresh_url(refresh("soon;url=/next"), BASE) is None  # delayを解釈できない
+    assert meta_refresh_url(refresh("5;url=/next"), BASE) is None  # 遅延あり
+    assert meta_refresh_url(refresh("0;url=javascript:alert(1)"), BASE) is None
+    assert meta_refresh_url('<meta name="refresh" content="0;url=/next">', BASE) is None
+    assert meta_refresh_url('<meta http-equiv="content-type" content="0;url=/next">', BASE) is None
+
+
+def test_meta_refresh_url_ignores_self_reference():
+    assert meta_refresh_url(refresh(f"0;url={BASE}"), BASE) is None
+    assert meta_refresh_url(refresh("0;url=#top"), BASE) is None
+    assert meta_refresh_url(refresh("0;url=page.html"), BASE) is None
+
+
+def test_meta_refresh_url_ignores_template():
+    inner = refresh("0;url=/next")
+    assert meta_refresh_url(f"<template>{inner}</template>", BASE) is None
+    assert meta_refresh_url(f"<template><template>{inner}</template>{inner}</template>", BASE) is None
+    # templateの後ろにある通常のrefreshは拾える
+    html = f"<template>{inner}</template>" + refresh("0;url=/after")
+    assert meta_refresh_url(html, BASE) == "https://example.com/after"
+
+
+@pytest.mark.parametrize(
+    ("target", "base"),
+    [
+        ("https://example.com:443/#top", "https://example.com/"),
+        ("http://example.com:80/", "http://example.com/"),
+        ("https://example.com/", "https://example.com:443/"),
+        ("https://[::1]:443/", "https://[::1]/"),
+    ],
+)
+def test_meta_refresh_url_ignores_default_port_self_reference(target, base):
+    assert meta_refresh_url(refresh(f"0;url={target}"), base) is None
+
+
+def test_meta_refresh_url_keeps_non_default_port():
+    assert meta_refresh_url(refresh("0;url=https://example.com:8443/"), "https://example.com/") == (
+        "https://example.com:8443/"
+    )
+    assert meta_refresh_url(refresh("0;url=http://example.com:443/"), "http://example.com/") == (
+        "http://example.com:443/"
+    )
+
+
+def test_meta_refresh_url_underflowing_delay_is_not_zero():
+    assert meta_refresh_url(refresh("0." + "0" * 330 + "1;url=/next"), BASE) is None
+    assert meta_refresh_url(refresh(".0;url=/next"), BASE) == "https://example.com/next"
+    assert meta_refresh_url(refresh("0.5;url=/next"), BASE) is None
+
+
+def test_meta_refresh_url_skips_invalid_and_uses_first_valid():
+    html = refresh("0;url=javascript:x") + refresh("5;url=/slow") + refresh("0;url=/first") + refresh("0;url=/second")
+    assert meta_refresh_url(html, BASE) == "https://example.com/first"
 
 
 # 文字の無害化
