@@ -14,6 +14,13 @@ uv run ktb.py
 uv run ktb.py https://www.python.org/   # 開くページを指定する場合
 ```
 
+[just](https://github.com/casey/just)を入れていれば、次のようにも起動できます。
+
+```sh
+just run
+just run https://www.python.org/
+```
+
 ### ktbコマンドのインストール
 
 ```sh
@@ -74,6 +81,7 @@ kittyの画像表示の方式(Unicodeプレースホルダー)かSixelに対応�
 
 ```sh
 uv run pytest
+just test   # justを使う場合
 ```
 
 - `ktb.py`: 起動用のファイル。
