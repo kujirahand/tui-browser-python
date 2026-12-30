@@ -150,8 +150,20 @@ class _CookiePolicy(DefaultCookiePolicy):
         return super().return_ok_domain(cookie, request)
 
 
-def _cookie_state(jar) -> dict[tuple[str, str, str], str | None]:
-    return {(c.domain, c.path, c.name): c.value for c in jar}
+def _cookie_fingerprint(c) -> tuple:
+    return (
+        c.value,
+        c.expires,
+        c.secure,
+        c.domain,
+        c.domain_specified,
+        c.path,
+        c.discard,
+    )
+
+
+def _cookie_state(jar) -> dict[tuple[str, str, str], tuple]:
+    return {(c.domain, c.path, c.name): _cookie_fingerprint(c) for c in jar}
 
 
 class _CookieJar(MozillaCookieJar):
@@ -159,7 +171,7 @@ class _CookieJar(MozillaCookieJar):
 
     def __init__(self, filename=None, policy=None) -> None:
         super().__init__(filename, policy=policy)
-        self.synced: dict[tuple[str, str, str], str | None] = {}
+        self.synced: dict[tuple[str, str, str], tuple] = {}
 
     def load(self, *args, **kwargs) -> None:
         super().load(*args, **kwargs)
@@ -216,15 +228,21 @@ def _save_cookies(jar: MozillaCookieJar) -> None:
                 merged.clear()
             current = _cookie_state(jar)
             synced = getattr(jar, "synced", {})
+            file_state = _cookie_state(merged)
             for cookie in jar:
                 key = (cookie.domain, cookie.path, cookie.name)
-                if key not in synced or synced[key] != cookie.value:
+                if key in synced and synced[key] == current[key]:
+                    continue  # 自分は変えていない
+                # 別プロセスが先に変えていたら、そのキーには適用しない
+                if key not in file_state or file_state[key] == synced.get(key):
                     merged.set_cookie(cookie)
-            for domain, cpath, name in synced.keys() - current.keys():
-                try:
-                    merged.clear(domain, cpath, name)
-                except KeyError:  # 既に別プロセスが消している
-                    pass
+            for key in synced.keys() - current.keys():
+                # 別プロセスが変えた(期限を延長した等)クッキーは消さない
+                if file_state.get(key) == synced[key]:
+                    try:
+                        merged.clear(*key)
+                    except KeyError:  # 既に別プロセスが消している
+                        pass
             # 認証情報を含むので、同じフォルダの一時ファイル(権限0600)に書いて置き換える
             fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
             os.close(fd)

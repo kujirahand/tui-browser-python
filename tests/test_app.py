@@ -394,6 +394,37 @@ def test_save_applies_own_deletion_and_keeps_other_additions(tmp_path):
     assert _sent_cookie(loaded, "http://b.example.test/") == "b=2"
 
 
+def test_save_applies_expiry_only_change(tmp_path):
+    path = str(tmp_path / "c.txt")
+    jar = app_module._new_cookie_jar(path)
+    _set_cookies(jar, "http://example.test/", "sid=1; Path=/; Max-Age=100")
+    app_module._save_cookies(jar)
+    before = next(iter(_load_jar(path))).expires
+    _set_cookies(jar, "http://example.test/", "sid=1; Path=/; Max-Age=100000")
+    app_module._save_cookies(jar)
+    after = next(iter(_load_jar(path))).expires
+    assert after > before
+
+
+def test_save_does_not_delete_cookie_extended_by_another_jar(tmp_path):
+    path = str(tmp_path / "c.txt")
+    seed = app_module._new_cookie_jar(path)
+    _set_cookies(seed, "http://example.test/", "sid=1; Path=/; Max-Age=100")
+    app_module._save_cookies(seed)
+    jar_a = _load_jar(path)
+    jar_b = _load_jar(path)
+    _set_cookies(jar_b, "http://example.test/", "sid=1; Path=/; Max-Age=100000")
+    app_module._save_cookies(jar_b)
+    extended = next(iter(_load_jar(path))).expires
+    jar_a.clear("example.test", "/", "sid")  # ローカルで期限切れになって消えた
+    _set_cookies(jar_a, "http://other.test/", "x=1; Path=/")
+    app_module._save_cookies(jar_a)
+    loaded = _load_jar(path)
+    sid = [c for c in loaded if c.name == "sid"]
+    assert len(sid) == 1 and sid[0].expires == extended
+    assert _sent_cookie(loaded, "http://other.test/") == "x=1"
+
+
 def test_cookie_jar_works_when_home_is_unresolvable(server, monkeypatch):
     monkeypatch.delenv("KTB_COOKIE_FILE")
 
