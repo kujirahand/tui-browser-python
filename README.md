@@ -4,6 +4,7 @@
 Windows、macOS、Linuxで動くように作っています。
 
 > 書籍掲載時のバージョンは、[こちら](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1)から確認できます。
+> TUIではなくGUIの自作ブラウザは、[アサガオ](https://github.com/kujirahand/asagao-browser)にあります。
 
 ## 起動
 
