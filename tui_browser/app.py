@@ -234,7 +234,7 @@ def _save_cookies(jar: MozillaCookieJar) -> None:
                 if key in synced and synced[key] == current[key]:
                     continue  # 自分は変えていない
                 # 別プロセスが先に変えていたら、そのキーには適用しない
-                if key not in file_state or file_state[key] == synced.get(key):
+                if file_state.get(key) == synced.get(key):
                     merged.set_cookie(cookie)
             for key in synced.keys() - current.keys():
                 # 別プロセスが変えた(期限を延長した等)クッキーは消さない

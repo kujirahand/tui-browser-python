@@ -394,6 +394,20 @@ def test_save_applies_own_deletion_and_keeps_other_additions(tmp_path):
     assert _sent_cookie(loaded, "http://b.example.test/") == "b=2"
 
 
+def test_save_does_not_revive_cookie_deleted_by_another_jar(tmp_path):
+    path = str(tmp_path / "c.txt")
+    seed = app_module._new_cookie_jar(path)
+    _set_cookies(seed, "http://example.test/", "sid=1; Path=/; Max-Age=100")
+    app_module._save_cookies(seed)
+    jar_a = _load_jar(path)
+    jar_b = _load_jar(path)
+    jar_b.clear("example.test", "/", "sid")
+    app_module._save_cookies(jar_b)
+    _set_cookies(jar_a, "http://example.test/", "sid=1; Path=/; Max-Age=100000")
+    app_module._save_cookies(jar_a)
+    assert _sent_cookie(_load_jar(path), "http://example.test/") is None
+
+
 def test_save_applies_expiry_only_change(tmp_path):
     path = str(tmp_path / "c.txt")
     jar = app_module._new_cookie_jar(path)
