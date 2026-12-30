@@ -1,4 +1,4 @@
-# KTB - kujirahand tui browser
+# KTBrowserPy
 
 English | [日本語](README-ja.md)
 
