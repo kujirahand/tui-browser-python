@@ -746,15 +746,6 @@ _NAV_BUTTONS = (
     ("nav-command", "[:] コマンド", "command_mode"),
     ("nav-quit", "[q] 終了", "quit"),
 )
-# ボタンを1行に並べるのに要る幅。ボタンの間は1桁ずつ空ける
-_NAV_BAR_WIDTH = sum(cell_len(label) for _, label, _ in _NAV_BUTTONS) + len(_NAV_BUTTONS) - 1
-
-
-class NavBar(Horizontal):
-    """下部バー。1行に収まらない幅では、3つずつ2行に並べる。"""
-
-    def on_resize(self, event: Resize) -> None:
-        self.set_class(event.size.width < _NAV_BAR_WIDTH, "narrow")
 
 
 # コマンドモードで見せる候補。openだけは、続けてURLを打てるよう入力欄に残す
@@ -775,11 +766,8 @@ class MiniBrowser(App[None]):
     #address-line.active { display: block; }
     #address { width: 1fr; height: 1; border: none; padding: 0 1; }
     #bar { height: 1; background: #ffffff; color: #000000; }
-    #bar.narrow { layout: grid; grid-size: 3; height: 2; }
-    NavButton { width: auto; height: 1; margin: 0 1 0 0; background: #ffffff; color: #000000; }
-    #bar.narrow NavButton { margin: 0; }
+    NavButton { width: auto; height: 1; margin: 0; background: #ffffff; color: #000000; }
     NavButton:hover { text-style: bold underline; }
-    #status-line { height: 1; background: #ffffff; color: #000000; }
     #mode { width: auto; height: 1; text-style: bold; }
     #status { width: 1fr; height: 1; padding: 0 1; background: #ffffff; color: #000000; text-wrap: nowrap; text-overflow: ellipsis; }
     #status.error { background: $error; color: $text; }
@@ -853,6 +841,7 @@ class MiniBrowser(App[None]):
         self._requested_images: set[str] = set()
         self._image_generation = 0  # 画像をOFFにするたびに増やす
         self._image_redraw_pending = False
+        self._pending_link_digit: str | None = None  # 本文で打った、リンク番号の1桁目
 
     def compose(self) -> ComposeResult:
         yield Static(_HEADER_EMPTY, id="header", markup=False)
@@ -868,11 +857,10 @@ class MiniBrowser(App[None]):
         with Horizontal(id="command-line"):
             yield Static(":", id="command-prompt", markup=False)
             yield Input(id="command")
-        with NavBar(id="bar"):
+        # ボタンと表示範囲と状態を1行に並べる。幅が足りなければ、右端の状態が省略される
+        with Horizontal(id="bar"):
             for button_id, label, _ in _NAV_BUTTONS:
                 yield NavButton(label, id=button_id)
-        # 下部バーに収まるよう、表示範囲は最下行の状態の表示と並べる
-        with Horizontal(id="status-line"):
             yield Static("", id="mode", markup=False)
             yield Static("URLを入力してEnterを押してください", id="status", markup=False)
 
@@ -900,8 +888,17 @@ class MiniBrowser(App[None]):
     def _handle_body_input(self, event: Key | Paste) -> bool:
         """本文にフォーカスがあるときの入力。ここで処理が済めばTrue。
 
-        番号と貼り付けは、内容をすべて選択した入力欄に送り、置き換えさせる。
+        数字は2桁そろった時点でリンクを開く。数字以外の入力で、1桁目は破棄する。
+        貼り付けは、内容をすべて選択した入力欄に送り、置き換えさせる。
         """
+        if isinstance(event, Key) and event.is_printable and event.character.isdecimal():
+            self._type_link_digit(event.character)
+            return True
+        if self._pending_link_digit is not None:
+            self._pending_link_digit = None
+            # 「もう1桁入力」の表示を戻す。Ctrl+Lの案内などは、この後で上書きする
+            if self.view is not None:
+                self._show_summary()
         if isinstance(event, Paste):
             self.action_focus_address()
             return False
@@ -911,12 +908,19 @@ class MiniBrowser(App[None]):
             self._enter_command_mode()
         elif event.character in _VI_KEYS:
             self.action_scroll_body(_VI_KEYS[event.character])
-        elif event.character.isdecimal():
-            self.action_focus_address()
-            return False
         else:
             self._show_status("URLを入力するには、Ctrl+Lを押してください")
         return True
+
+    def _type_link_digit(self, digit: str) -> None:
+        """本文で打った数字。1桁目は覚えておき、2桁目でそのリンクを開く。"""
+        if self._pending_link_digit is None:
+            self._pending_link_digit = digit
+            self._show_status(f"リンク番号: {digit}(もう1桁入力してください)")
+            return
+        text = self._pending_link_digit + digit
+        self._pending_link_digit = None
+        self.action_open_link(link_number_from_input(text))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "command":
@@ -930,7 +934,8 @@ class MiniBrowser(App[None]):
             self.action_open_link(number)
 
     def action_open_link(self, number: int) -> None:
-        url = self.view.link_url(number) if self.view else None
+        self._pending_link_digit = None  # クリックで開いたときも、入力途中の1桁目は破棄する
+        url =self.view.link_url(number) if self.view else None
         if url is None:
             self._show_status("その番号のリンクはありません", error=True)
         elif is_same_page_link(self.page.url, url):
@@ -981,6 +986,7 @@ class MiniBrowser(App[None]):
             self._show_mode()
 
     def action_focus_address(self) -> None:
+        self._pending_link_digit = None
         self._leave_command_mode()
         self._address_focused_while_loading = True
         self.query_one("#address-line").add_class("active")
@@ -1031,6 +1037,7 @@ class MiniBrowser(App[None]):
             self._execute_command(name)
 
     def _enter_command_mode(self) -> None:
+        self._pending_link_digit = None
         self.query_one("#command-line").add_class("active")
         self.query_one("#command-help").add_class("active")
         # action_focus_addressと同じく、続けて届いたキーもコマンド入力欄に送られる
@@ -1106,6 +1113,7 @@ class MiniBrowser(App[None]):
         # 番号が変わることで、先に始めた取得の結果は無視される
         self._request_id += 1
         self._navigation = navigation
+        self._pending_link_digit = None
         self._address_at_request = self.query_one("#address", Input).value
         self._address_focused_while_loading = False
         self._address_focused_at_load = self._address_has_focus()
@@ -1139,6 +1147,7 @@ class MiniBrowser(App[None]):
             return
 
         page = message.result
+        self._pending_link_digit = None  # 取得中に打った1桁目は、新しいページに持ち越さない
         self.history.commit(self._navigation, page.url)
         self.page = page
         self._images = {}
@@ -1223,7 +1232,7 @@ class MiniBrowser(App[None]):
         self.query_one("#body", VerticalScroll).scroll_home(animate=False)
 
     def _show_mode(self) -> None:
-        """最下行の左端に、表示している範囲と、画像がOFFであることを表示する。"""
+        """下部バーのボタンの右に、表示している範囲と、画像がOFFであることを表示する。"""
         mode = " [ページ全体]" if self.view is self.page else " [本文のみ]"
         if not self._images_enabled:
             mode += " [画像OFF]"
