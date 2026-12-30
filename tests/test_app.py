@@ -969,6 +969,75 @@ async def test_click_link(app):
         assert app.focused.id == "body"
 
 
+async def test_click_link_while_address_focused(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.press("ctrl+l")
+        assert app.focused.id == "address"
+        # クリックで本文へフォーカスが移っても、リンクとして処理される
+        await pilot.click(PageView, offset=(4, 2))
+        await wait_until(pilot, lambda: app.page.url == B)
+        assert app.focused.id == "body"
+        assert not app.query_one("#address-line").display
+
+
+async def test_click_body_while_address_focused_hides_address_line(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.press("ctrl+l")
+        assert app.focused.id == "address"
+        assert app.query_one("#address-line").display
+        # リンクでない位置(行0は見出し)をクリックしても、Click 処理後にアドレス行が隠れる
+        await pilot.click(PageView, offset=(0, 0))
+        await pilot.pause()
+        assert app.page.url == A  # 遷移していない
+        assert app.focused.id == "body"
+        assert not app.query_one("#address-line").display
+
+
+async def test_drag_without_click_hides_address_line(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.press("ctrl+l")
+        assert app.focused.id == "address"
+        assert app.query_one("#address-line").display
+        await pilot.mouse_down(PageView, offset=(4, 2))
+        # 別のウィジェットで離すのでClickは発生しない
+        await pilot.mouse_up("#bar")
+        # 解消はタイマー待ち
+        await wait_until(pilot, lambda: not app.query_one("#address-line").display)
+        assert app.page.url == A  # 遷移していない
+        assert app.focused.id == "body"
+
+
+async def test_refocus_address_while_click_pending_keeps_address_line(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.press("ctrl+l")
+        await pilot.mouse_down(PageView, offset=(4, 2))
+        await pilot.press("ctrl+l")
+        assert app.focused.id == "address"
+        await pilot.mouse_up("#bar")
+        await pilot.pause(0.3)  # タイマーが発火したあとも行が残ること
+        assert app.query_one("#address-line").display
+        assert app.focused.id == "address"
+
+
+async def test_stale_timer_does_not_hide_address_line_during_next_press(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, A)
+        await pilot.press("ctrl+l")
+        await pilot.mouse_down(PageView, offset=(4, 2))
+        await pilot.mouse_up("#bar")  # ドラッグ終了でタイマーが予約される
+        await pilot.press("ctrl+l")  # 保留を取り消す
+        await pilot.mouse_down(PageView, offset=(4, 2))  # 押したままにする
+        await pilot.pause(0.3)  # 古いタイマーが発火する時間
+        assert app.query_one("#address-line").display
+        await pilot.mouse_up(PageView, offset=(4, 2))
+        await wait_until(pilot, lambda: not app.query_one("#address-line").display)
+        assert app.page.url == A  # pilotのmouse_upはClickを生成しない
+
+
 async def test_same_page_link_does_not_fetch(app, web):
     async with app.run_test() as pilot:
         await visit(pilot, A)
@@ -2062,9 +2131,6 @@ async def test_opening_page_closes_form_line(form_app, web):
     async with form_app.run_test(size=(80, 20)) as pilot:
         await visit(pilot, FORM)
         await enter(pilot, B)
-        # アドレスにフォーカスがある状態でのクリックには別Issueの既知の問題があるため、
-        # 先に本文へフォーカスを戻しておく
-        await pilot.press("escape")
         await click_field(pilot, "[F5]")  # 取得中に編集を始める
         assert form_line_visible(form_app)
         web.gates[B].set()
