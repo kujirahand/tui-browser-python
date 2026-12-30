@@ -22,7 +22,7 @@ from http.client import HTTPException
 from http.cookiejar import DefaultCookiePolicy, MozillaCookieJar
 from itertools import takewhile
 from pathlib import Path
-from urllib.parse import urldefrag
+from urllib.parse import urldefrag, urlparse
 
 import truststore
 from PIL import Image as PILImage
@@ -98,10 +98,59 @@ def _cookie_path() -> Path:
     return Path.home() / ".local" / "share" / "ktb" / "cookies.txt"
 
 
+# よくある複合サフィックス(完全な一覧ではない)。これらを指定したDomainクッキーは受け付けない
+_PUBLIC_SUFFIXES = frozenset(
+    """
+    co.uk org.uk me.uk ltd.uk plc.uk net.uk sch.uk ac.uk gov.uk
+    com.au net.au org.au edu.au gov.au asn.au id.au
+    co.jp ne.jp or.jp go.jp ac.jp ad.jp ed.jp gr.jp lg.jp
+    com.tw org.tw gov.tw edu.tw net.tw
+    com.cn net.cn org.cn gov.cn com.hk com.kr co.kr or.kr go.kr ne.kr
+    com.br com.mx gob.mx com.ar co.in net.in org.in firm.in gen.in ind.in
+    com.sg com.my co.nz org.nz com.pl com.tr co.za com.vn com.ph
+    co.id com.co com.pe com.ve com.cl com.ec com.py com.uy com.gt com.do
+    """.split()
+)
+
+
+def _request_hostname(request) -> str:
+    return (urlparse(request.get_full_url()).hostname or "").lower()
+
+
+class _CookiePolicy(DefaultCookiePolicy):
+    """標準のポリシーに、公開サフィックスの拒否と単一ラベルホストの扱いの修正を足す。"""
+
+    def __init__(self) -> None:
+        # Domain属性なしのクッキーはそのホストだけに送る(サブドメインには送らない)
+        super().__init__(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+
+    @staticmethod
+    def _is_public_suffix(cookie) -> bool:
+        if not cookie.domain_specified:
+            return False
+        d = cookie.domain.lstrip(".").lower()
+        return "." not in d or d in _PUBLIC_SUFFIXES
+
+    def set_ok_domain(self, cookie, request):
+        if self._is_public_suffix(cookie):
+            return False
+        if not cookie.domain_specified:
+            # 標準ライブラリは http://foo/ を foo.local と読み替える。元のホスト名に戻す
+            raw = _request_hostname(request)
+            if raw and "." not in raw and cookie.domain == raw + ".local":
+                cookie.domain = raw
+        return super().set_ok_domain(cookie, request)
+
+    def return_ok_domain(self, cookie, request):
+        if self._is_public_suffix(cookie):
+            return False
+        if not cookie.domain_specified and _request_hostname(request) == cookie.domain:
+            return True
+        return super().return_ok_domain(cookie, request)
+
+
 def _new_cookie_jar(filename: str | None) -> MozillaCookieJar:
-    # Domain属性なしのクッキーはそのホストだけに送る(サブドメインには送らない)
-    policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
-    return MozillaCookieJar(filename, policy=policy)
+    return MozillaCookieJar(filename, policy=_CookiePolicy())
 
 
 def _cookie_jar() -> MozillaCookieJar:
@@ -123,23 +172,43 @@ def _cookie_jar() -> MozillaCookieJar:
 
 
 def _save_cookies(jar: MozillaCookieJar) -> None:
-    """クッキーを保存する。失敗してもブラウジングは止めず、メモリ上だけで続ける。"""
+    """クッキーを保存する。失敗してもブラウジングは止めず、メモリ上だけで続ける。
+
+    別プロセスが先に保存したクッキーを消さないよう、保存ファイルの最新内容にマージして書く。
+    """
     if not jar.filename:
         return
     tmp_name = None
+    lock_file = None
     try:
         with _cookie_lock:
             path = Path(jar.filename)
             path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                import fcntl
+
+                lock_file = open(path.parent / (path.name + ".lock"), "a")
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+            except (OSError, ImportError):  # ロックできない環境では、そのまま続ける
+                pass
+            merged = _new_cookie_jar(str(path))
+            try:
+                merged.load(ignore_discard=True)
+            except (OSError, ValueError):  # 無い・壊れている・読めない
+                merged.clear()
+            for cookie in jar:
+                merged.set_cookie(cookie)
             # 認証情報を含むので、同じフォルダの一時ファイル(権限0600)に書いて置き換える
             fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
             os.close(fd)
-            jar.save(filename=tmp_name, ignore_discard=True)
+            merged.save(filename=tmp_name, ignore_discard=True)
             os.replace(tmp_name, path)
             tmp_name = None
     except (OSError, ValueError):
         pass
     finally:
+        if lock_file:
+            lock_file.close()  # ロックも解放される
         if tmp_name:
             try:
                 os.unlink(tmp_name)

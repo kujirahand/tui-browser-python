@@ -304,7 +304,49 @@ def test_save_replaces_file_with_0600(tmp_path):
     app_module._save_cookies(jar)
     assert path.stat().st_mode & 0o777 == 0o600
     assert "a\t1" in path.read_text()
-    assert [p.name for p in tmp_path.iterdir()] == ["cookies.txt"]  # 一時ファイルが残らない
+    # 一時ファイルが残らない(ロック用のファイルだけは残る)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cookies.txt", "cookies.txt.lock"]
+
+
+def test_public_suffix_domain_cookie_is_rejected(tmp_path):
+    path = tmp_path / "c.txt"
+    jar = app_module._new_cookie_jar(str(path))
+    _set_cookies(jar, "http://a.co.uk/", "a=1; Domain=co.uk; Path=/")
+    assert _sent_cookie(jar, "http://a.co.uk/") is None
+    assert _sent_cookie(jar, "http://b.co.uk/") is None
+    app_module._save_cookies(jar)
+    assert "a\t1" not in path.read_text()
+
+
+def test_single_label_domain_cookie_is_rejected(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "http://example.com/", "a=1; Domain=com; Path=/")
+    assert _sent_cookie(jar, "http://example.com/") is None
+    assert _sent_cookie(jar, "http://other.com/") is None
+
+
+def test_single_label_host_cookie_is_not_sent_to_local_host(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "http://foo/", "a=1; Path=/")
+    assert _sent_cookie(jar, "http://foo/") == "a=1"
+    assert _sent_cookie(jar, "http://foo.local/") is None
+    loaded = _cookie_roundtrip(jar)
+    assert _sent_cookie(loaded, "http://foo/") == "a=1"
+    assert _sent_cookie(loaded, "http://foo.local/") is None
+
+
+def test_save_merges_cookies_saved_by_another_jar(tmp_path):
+    path = str(tmp_path / "c.txt")
+    jar_a = app_module._new_cookie_jar(path)  # Bが保存する前に読み込んだ状態
+    jar_b = app_module._new_cookie_jar(path)
+    _set_cookies(jar_b, "http://b.example.test/", "b=2; Path=/")
+    app_module._save_cookies(jar_b)
+    _set_cookies(jar_a, "http://a.example.test/", "a=1; Path=/")
+    app_module._save_cookies(jar_a)
+    loaded = app_module._new_cookie_jar(path)
+    loaded.load(ignore_discard=True)
+    assert _sent_cookie(loaded, "http://a.example.test/") == "a=1"
+    assert _sent_cookie(loaded, "http://b.example.test/") == "b=2"
 
 
 def test_cookie_jar_works_when_home_is_unresolvable(server, monkeypatch):
