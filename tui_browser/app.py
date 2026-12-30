@@ -8,6 +8,7 @@ import os
 import re
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -18,7 +19,9 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from email.message import Message as Headers
 from http.client import HTTPException
+from http.cookiejar import DefaultCookiePolicy, MozillaCookieJar
 from itertools import takewhile
+from pathlib import Path
 from urllib.parse import urldefrag
 
 import truststore
@@ -80,6 +83,87 @@ _STORED_IMAGE_SIDE = 1200  # メモリを節約するため、この大きさま
 
 class FetchError(Exception):
     """ページの取得の失敗。メッセージはそのまま画面に表示できる。"""
+
+
+_COOKIE_FILE_ENV = "KTB_COOKIE_FILE"
+# extract_cookies・add_cookie_header・saveを直列にするための、共有のロック
+_cookie_lock = threading.RLock()
+_shared_cookie_jar: MozillaCookieJar | None = None
+
+
+def _cookie_path() -> Path:
+    """クッキーの保存先。環境変数KTB_COOKIE_FILEがあればそれを使う。"""
+    if path := os.environ.get(_COOKIE_FILE_ENV):
+        return Path(path)
+    return Path.home() / ".local" / "share" / "ktb" / "cookies.txt"
+
+
+def _new_cookie_jar(filename: str | None) -> MozillaCookieJar:
+    # Domain属性なしのクッキーはそのホストだけに送る(サブドメインには送らない)
+    policy = DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    return MozillaCookieJar(filename, policy=policy)
+
+
+def _cookie_jar() -> MozillaCookieJar:
+    """全ての通信で共有するCookieJar。初回に保存ファイルを読み込む(壊れていれば空から始める)。"""
+    global _shared_cookie_jar
+    with _cookie_lock:
+        if _shared_cookie_jar is None:
+            try:
+                jar = _new_cookie_jar(str(_cookie_path()))
+            except Exception:  # 保存先を決められないときは、メモリ上だけで続ける
+                jar = _new_cookie_jar(None)
+            try:
+                # セッションクッキーも再起動後に残す。期限切れのものは読み込まない
+                jar.load(ignore_discard=True)
+            except (OSError, ValueError):  # 無い・壊れている・読めない
+                jar.clear()
+            _shared_cookie_jar = jar
+        return _shared_cookie_jar
+
+
+def _save_cookies(jar: MozillaCookieJar) -> None:
+    """クッキーを保存する。失敗してもブラウジングは止めず、メモリ上だけで続ける。"""
+    if not jar.filename:
+        return
+    tmp_name = None
+    try:
+        with _cookie_lock:
+            path = Path(jar.filename)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # 認証情報を含むので、同じフォルダの一時ファイル(権限0600)に書いて置き換える
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+            os.close(fd)
+            jar.save(filename=tmp_name, ignore_discard=True)
+            os.replace(tmp_name, path)
+            tmp_name = None
+    except (OSError, ValueError):
+        pass
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+class _SavingCookieProcessor(urllib.request.HTTPCookieProcessor):
+    """応答を受けるたび(リダイレクトの途中も含む)に、クッキーを保存する。"""
+
+    def http_request(self, request):
+        with _cookie_lock:
+            return super().http_request(request)
+
+    def http_response(self, request, response):
+        with _cookie_lock:
+            response = super().http_response(request, response)
+            headers = response.info()
+            if headers.get_all("Set-Cookie") or headers.get_all("Set-Cookie2"):
+                _save_cookies(self.cookiejar)
+        return response
+
+    https_request = http_request
+    https_response = http_response
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -205,7 +289,9 @@ def _download(
         # 環境によって(uvで入れたmacOSのPythonなど)ルート証明書が足りない
         context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         opener = urllib.request.build_opener(
-            _SafeRedirectHandler, urllib.request.HTTPSHandler(context=context)
+            _SafeRedirectHandler,
+            urllib.request.HTTPSHandler(context=context),
+            _SavingCookieProcessor(_cookie_jar()),
         )
         deadline = time.monotonic() + timeout
         with opener.open(request, timeout=timeout) as response:

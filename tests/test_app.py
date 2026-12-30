@@ -18,6 +18,7 @@ from textual.events import Key, Paste
 from textual.style import Style
 from textual.widgets import Input, Static
 
+from tui_browser import app as app_module
 from tui_browser.browser_core import Navigation, parse_html
 from tui_browser.app import (
     FetchError,
@@ -88,6 +89,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(b"x" * 2000)
             case "/short":
                 self.reply(b"x", Content_Length="100")
+            case "/cookie-set":
+                self.reply(b"<p>set</p>", Set_Cookie="sid=abc; Path=/")
+            case "/cookie-session-and-expired":
+                self.reply(b"<p>set</p>", Set_Cookie="old=1; Expires=Thu, 01 Jan 2004 00:00:00 GMT; Path=/")
+            case "/cookie-show":
+                cookie = self.headers.get("Cookie", "")
+                self.reply(b"<p>cookie=" + cookie.encode() + b"</p>")
+            case "/cookie-redirect":
+                self.reply(status=302, Location="/cookie-show", Set_Cookie="hop=1; Path=/")
             case "/slow":
                 time.sleep(1)
             case "/drip":
@@ -110,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(b"<p>" + content_type.encode() + b" " + body + b"</p>")
             case "/post-redirect":
                 self.reply(status=303, Location="/dir/final")
+            case "/login":
+                self.reply(status=303, Location="/cookie-show", Set_Cookie="session=s1; Path=/")
             case _:
                 self.reply(b"none", status=404)
 
@@ -127,6 +139,19 @@ def server():
 @pytest.fixture(autouse=True)
 def no_proxy(monkeypatch):
     monkeypatch.setenv("no_proxy", "*")
+
+
+@pytest.fixture(autouse=True)
+def cookie_file(monkeypatch, tmp_path):
+    """テストごとに、一時ファイルを保存先にした空のjarを使う(利用者のクッキーに触れない)。"""
+    path = tmp_path / "ktb" / "cookies.txt"
+    monkeypatch.setenv("KTB_COOKIE_FILE", str(path))
+    monkeypatch.setattr(app_module, "_shared_cookie_jar", None)
+    return path
+
+
+def cookie_text(page):
+    return page.blocks[0].text
 
 
 def test_fetch_decodes_and_parses(server):
@@ -148,6 +173,150 @@ def test_fetch_page_post(server):
     assert fetch_page_post(server + "/post-redirect", b"x=1").url == server + "/dir/final"
     with pytest.raises(FetchError, match="404"):
         fetch_page_post(server + "/sjis", b"")
+
+
+def test_cookie_is_sent_on_next_request(server):
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie="
+    fetch_page(server + "/cookie-set")
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=sid=abc"
+
+
+def test_cookie_is_set_during_redirect(server):
+    # リダイレクトの途中で受け取ったクッキーも、リダイレクト先に送られる
+    assert cookie_text(fetch_page(server + "/cookie-redirect")) == "cookie=hop=1"
+
+
+def test_cookie_is_not_sent_to_other_host(server):
+    fetch_page(server + "/cookie-set")
+    other = server.replace("127.0.0.1", "localhost")
+    assert cookie_text(fetch_page(other + "/cookie-show")) == "cookie="
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=sid=abc"
+
+
+def test_expired_cookie_is_not_sent(server, cookie_file):
+    fetch_page(server + "/cookie-session-and-expired")
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie="
+    # ファイルにある期限切れのクッキーも、読み込んで送ることはない
+    host = "127.0.0.1"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        f"{host}\tFALSE\t/\tFALSE\t1072915200\told\t1\n"
+        f"{host}\tFALSE\t/\tFALSE\t4102444800\tnew\t2\n"
+    )
+    app_module._shared_cookie_jar = None
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=new=2"
+
+
+def test_cookie_keeps_session_after_post(server):
+    page = fetch_page_post(server + "/login", b"user=a")
+    assert page.url == server + "/cookie-show"
+    assert cookie_text(page) == "cookie=session=s1"  # リダイレクト先にも送られる
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=session=s1"
+
+
+def test_cookie_is_saved_and_loaded(server, cookie_file):
+    fetch_page(server + "/cookie-set")  # expiresのないセッションクッキー
+    text = cookie_file.read_text()
+    assert "sid\tabc" in text
+    # 新しいjarで読み戻しても送られる(ignore_discard)
+    app_module._shared_cookie_jar = None
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=sid=abc"
+
+
+def test_cookie_file_failures_do_not_stop_browsing(server, cookie_file, tmp_path, monkeypatch):
+    # 壊れたファイルは無視して空から始める
+    cookie_file.parent.mkdir(parents=True)
+    cookie_file.write_text("garbage\nnot a cookie file")
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie="
+    # 保存先のフォルダが作れなくても、メモリ上では続けられる
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    monkeypatch.setenv("KTB_COOKIE_FILE", str(blocker / "sub" / "cookies.txt"))
+    app_module._shared_cookie_jar = None
+    fetch_page(server + "/cookie-set")
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=sid=abc"
+
+
+def _cookie_roundtrip(jar):
+    path = os.path.join(os.path.dirname(jar.filename), "rt.txt")
+    jar.save(filename=path, ignore_discard=True)
+    loaded = app_module._new_cookie_jar(path)
+    loaded.load(ignore_discard=True)
+    return loaded
+
+
+def _set_cookies(jar, url, *set_cookie):
+    from email.message import Message
+
+    class Resp:
+        def info(self):
+            msg = Message()
+            for value in set_cookie:
+                msg["Set-Cookie"] = value
+            return msg
+
+    jar.extract_cookies(Resp(), urllib.request.Request(url))
+
+
+def _sent_cookie(jar, url):
+    req = urllib.request.Request(url)
+    jar.add_cookie_header(req)
+    return req.get_header("Cookie")
+
+
+def test_host_only_cookie_is_not_sent_to_subdomain(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "http://example.test/", "a=1; Path=/")
+    assert _sent_cookie(jar, "http://example.test/") == "a=1"
+    assert _sent_cookie(jar, "http://sub.example.test/") is None
+    loaded = _cookie_roundtrip(jar)
+    assert _sent_cookie(loaded, "http://example.test/") == "a=1"
+    assert _sent_cookie(loaded, "http://sub.example.test/") is None
+
+
+def test_explicit_domain_cookie_is_sent_to_subdomain(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "http://example.test/", "a=1; Domain=example.test; Path=/")
+    assert _sent_cookie(jar, "http://sub.example.test/") == "a=1"
+    assert _sent_cookie(_cookie_roundtrip(jar), "http://sub.example.test/") == "a=1"
+
+
+def test_cookie_is_not_sent_outside_path(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "http://example.test/app/x", "a=1; Path=/app")
+    assert _sent_cookie(jar, "http://example.test/app/y") == "a=1"
+    assert _sent_cookie(jar, "http://example.test/other") is None
+
+
+def test_secure_cookie_is_sent_only_over_https(tmp_path):
+    jar = app_module._new_cookie_jar(str(tmp_path / "c.txt"))
+    _set_cookies(jar, "https://example.test/", "a=1; Path=/; Secure")
+    assert _sent_cookie(jar, "http://example.test/") is None
+    assert _sent_cookie(jar, "https://example.test/") == "a=1"
+
+
+def test_save_replaces_file_with_0600(tmp_path):
+    path = tmp_path / "cookies.txt"
+    path.write_text("old")
+    path.chmod(0o644)
+    jar = app_module._new_cookie_jar(str(path))
+    _set_cookies(jar, "http://example.test/", "a=1; Path=/")
+    app_module._save_cookies(jar)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert "a\t1" in path.read_text()
+    assert [p.name for p in tmp_path.iterdir()] == ["cookies.txt"]  # 一時ファイルが残らない
+
+
+def test_cookie_jar_works_when_home_is_unresolvable(server, monkeypatch):
+    monkeypatch.delenv("KTB_COOKIE_FILE")
+
+    def broken_home():
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(app_module.Path, "home", staticmethod(broken_home))
+    monkeypatch.setattr(app_module, "_shared_cookie_jar", None)
+    fetch_page(server + "/cookie-set")
+    assert cookie_text(fetch_page(server + "/cookie-show")) == "cookie=sid=abc"
 
 
 def test_fetch_keeps_fragment(server):
