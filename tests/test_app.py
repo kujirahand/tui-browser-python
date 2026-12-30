@@ -606,6 +606,37 @@ async def test_vi_keys_scroll_body(app):
         assert app.query_one("#address", Input).value == C
 
 
+async def test_home_and_end_scroll_body(app):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, C)
+        body = app.query_one("#body")
+        await pilot.press("end")
+        await pilot.pause()
+        bottom = body.scroll_y
+        assert bottom > 0
+        await pilot.press("j")
+        await pilot.pause()
+        assert body.scroll_y == bottom
+        await pilot.press("home")
+        await pilot.pause()
+        assert body.scroll_y == 0
+
+
+async def test_clicking_address_while_loading_keeps_focus(app, web):
+    async with app.run_test(size=(60, 20)) as pilot:
+        await visit(pilot, A)
+        web.gates[B] = threading.Event()
+        await pilot.click(PageView, offset=(4, 2))
+        await wait_until(pilot, lambda: B in web.requests)
+        await pilot.click("#address")
+        assert isinstance(app.focused, Input)
+        web.gates[B].set()
+        await wait_until(pilot, lambda: app.page.url == B)
+        assert isinstance(app.focused, Input)
+        await pilot.press(*"hj")
+        assert app.query_one("#address", Input).value == "hj"
+
+
 async def test_vi_keys_are_typed_in_address(app):
     async with app.run_test(size=(60, 20)) as pilot:
         await pilot.press(*"hjkl")  # 起動した直後は、入力欄にフォーカスがある

@@ -706,6 +706,8 @@ class MiniBrowser(App[None]):
         Binding("down", "scroll_body('down')", show=False),
         Binding("pageup", "scroll_body('page_up')", show=False),
         Binding("pagedown", "scroll_body('page_down')", show=False),
+        Binding("home", "scroll_body('home')", show=False),
+        Binding("end", "scroll_body('end')", show=False),
     ]
 
     class FetchFinished(Message):
@@ -742,6 +744,7 @@ class MiniBrowser(App[None]):
         self._navigation = Navigation.VISIT
         self._address_at_request = ""
         self._address_focused_while_loading = False
+        self._address_focused_at_load = False
         self._image_support = image_support  # Noneなら、画像は取得も表示もしない
         self._image_fetcher = image_fetcher
         self._images: dict[str, PILImage.Image] = {}  # 開いているページの、取得した画像
@@ -875,6 +878,7 @@ class MiniBrowser(App[None]):
         self._navigation = navigation
         self._address_at_request = self.query_one("#address", Input).value
         self._address_focused_while_loading = False
+        self._address_focused_at_load = isinstance(self.focused, Input)
         self._show_status(f"取得中: {url}")
         # Textualのスレッドワーカーは終了時に通信の完了を待つため、
         # すぐに終了できるデーモンスレッドを使う
@@ -914,7 +918,9 @@ class MiniBrowser(App[None]):
         if address.value == self._address_at_request:
             address.value = page.url
             address.select_all()
-            if not self._address_focused_while_loading:
+            # 取得中にクリックやTabで入力欄に移った場合も、フォーカスを残す
+            moved_to_address = not self._address_focused_at_load and isinstance(self.focused, Input)
+            if not (self._address_focused_while_loading or moved_to_address):
                 self.action_focus_body()
         self._show_summary()
 
