@@ -1,4 +1,4 @@
-# KTB - Kujirahand Tui Browser
+# KTB - kujirahand tui browser
 
 `ktb`は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
 Pythonが動作する環境(Windows、macOS、Linux)で動くように作っています。
