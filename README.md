@@ -1,204 +1,208 @@
 # KTB - kujirahand tui browser
 
-`ktb`は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
-Pythonが動作する環境(Windows、macOS、Linux)で動くように作っています。
+English | [日本語](README-ja.md)
 
-> 書籍掲載時のバージョンは、[こちら](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1)から確認できます。
-> TUIではなくGUIの自作ブラウザは、[アサガオ](https://github.com/kujirahand/asagao-browser)にあります。
+`ktb` is a small web browser that runs inside your terminal. You can read pages and follow links.
+It is built to run anywhere Python runs (Windows, macOS, Linux).
 
-## 起動
+Screenshots of pages actually opened in ktb are available in the [Gallery](docs/gallery.md).
 
-[uv](https://docs.astral.sh/uv/)が必要です。
+> The version featured in the book is available [here](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1).
+> A homemade GUI browser (not a TUI) is available as [Asagao](https://github.com/kujirahand/asagao-browser).
+
+## Launch
+
+[uv](https://docs.astral.sh/uv/) is required.
 
 ```sh
 uv run ktb.py
-uv run ktb.py https://www.python.org/   # 開くページを指定する場合
-uv run ktb.py --no-images               # 画像を取得せずに起動する場合
+uv run ktb.py https://www.python.org/   # to specify the page to open
+uv run ktb.py --no-images               # to start without fetching images
 ```
 
-[just](https://github.com/casey/just)を入れていれば、次のようにも起動できます。
+If you have [just](https://github.com/casey/just) installed, you can also launch it like this:
 
 ```sh
 just run
 just run https://www.python.org/
 ```
 
-### ktbコマンドのインストール
+### Installing the ktb command
 
 ```sh
 uv run ktb.py --install
 ```
 
-これで、どのフォルダからでも`ktb`や`ktb https://www.python.org/`で起動できます。
-`uv tool install`を使って、専用の環境にプログラムの写しを入れます。
+After this, you can launch it from any folder with `ktb` or `ktb https://www.python.org/`.
+It uses `uv tool install` to put a copy of the program in a dedicated environment.
 
-- 別の`ktb`コマンドがPATHにあれば、その場所を示して中止します。
-- PATHが通っていない場合は、表示される案内に従ってください。
-- ソースコードを更新したら、同じコマンドをもう一度実行すると反映されます。
-- 取り除くときは`uv tool uninstall tui-browser-python`を実行します。
+- If another `ktb` command is already on the PATH, it shows its location and aborts.
+- If the installation directory is not on your PATH, follow the on-screen instructions.
+- After updating the source code, run the same command again to apply the changes.
+- To remove it, run `uv tool uninstall tui-browser-python`.
 
-## 使い方
+## Usage
 
-画面は次のように並んでいます。
+The screen is laid out as follows.
 
-- 上部バー: `{HTMLタイトル} | URL`を表示します。
-- 本文: ページの内容です。
-- 下部バー: `[●] 再読込`、`[←] 戻る`、`[→] 進む`、`[i] URL/検索語句入力`、`[:] コマンド`、`[q] 終了`のボタンです。クリックすると、その操作を行います。ボタンの右に、表示範囲(`[本文のみ]`など)と、状態やエラーの表示が続きます。下部バーは常に1行で、端末の幅が足りないときは右側(状態の表示)が省略されます。
+- Top bar: shows `{HTML title} | URL`.
+- Body: the content of the page.
+- Bottom bar: buttons `[●] 再読込` (Reload), `[←] 戻る` (Back), `[→] 進む` (Forward), `[i] URL/検索語句入力` (URL/search input), `[:] コマンド` (Command), `[q] 終了` (Quit). Clicking one performs that action. To the right of the buttons come the display range (such as `[本文のみ]` (Body only)) and the status or error display. The bottom bar is always a single line; when the terminal is too narrow, the right side (the status display) is omitted.
 
-URLの入力欄は本文の上に、コマンドの候補と入力欄は本文と下部バーの間に、必要なときだけ現れます(ページを開く前は、URLの入力欄を出したままにします)。
+The URL input field appears above the body, and the command suggestions and input field appear between the body and the bottom bar, only when needed (before a page is opened, the URL input field stays visible).
 
-入力欄にURLを入れてEnterを押します。`https://`は省略できます。
-リンクは`[01]説明`のように、2桁の番号で表示されます(100番以降は3桁です)。本文で番号を2桁打つと(例: `03`)、Enterを押さずにそのまま移動します。1桁目を打ったあとに数字以外のキーを押すと、打った数字は取り消されます。URLの入力欄では、従来どおり番号を入力してEnterを押しても移動できます(`01`でも`1`でも同じリンクです。100番以降のリンクはこちらで開きます)。クリックしても移動します。有効なリンクは青文字と下線で表示されます(見出しの中では、見出しの文字色のまま下線だけが付きます)。`mailto:`など辿れないものは普通の文字で表示されます。
-リンクの番号`[01]`は、黄色の背景に白文字で目立つように表示します。
-入力欄やコマンドでも、数字だけの入力は、常にリンクの番号として扱います。
-URLでない言葉(`python チュートリアル`、`プログラミング`など)は、[DuckDuckGo Lite](https://lite.duckduckgo.com/lite/)で検索します。
+Enter a URL in the input field and press Enter. `https://` can be omitted.
+Links are shown with two-digit numbers, like `[01]description` (three digits from number 100 on). Typing a two-digit number in the body (e.g. `03`) jumps to that link without pressing Enter. If you press a non-digit key after the first digit, the digit you typed is discarded. In the URL input field, you can still enter a number and press Enter as before (`01` and `1` are the same link; links numbered 100 and above are opened this way). Clicking also follows a link. Valid links are shown in blue with an underline (inside headings, they keep the heading's text color and only get an underline). Things that cannot be followed, such as `mailto:`, are shown as plain text.
+The link number `[01]` is highlighted with white text on a yellow background.
+In the input field and in commands as well, input consisting only of digits is always treated as a link number.
+Words that are not URLs (such as `python tutorial` or `programming`) are searched with [DuckDuckGo Lite](https://lite.duckduckgo.com/lite/).
 
-ページを開くと、本文にフォーカスが移ります。番号(2桁)はそのまま打てます。
-別のURLを入力するときは、Ctrl+Lか、下部バーの`[i] URL/検索語句入力`で入力欄を出します。Escで本文に戻ると、入力欄は隠れます。
+When a page opens, the focus moves to the body. You can type the (two-digit) numbers directly.
+To enter another URL, press Ctrl+L or use `[i] URL/検索語句入力` (URL/search input) in the bottom bar to bring up the input field. Pressing Esc to return to the body hides the input field.
 
-| キー | 操作 |
+| Key | Action |
 |---|---|
-| Ctrl+P | 戻る |
-| Ctrl+N | 進む |
-| Ctrl+R | 再読込 |
-| Ctrl+T | 本文だけの表示と、ページ全体の表示を切り替え |
-| Ctrl+L | 入力欄を選択 |
-| Ctrl+G / Ctrl+I | 画像のONとOFFを切り替え |
-| Esc | 本文を選択(コマンドモードの取り消し) |
-| : | コマンドモードに入る(本文を選択しているとき) |
-| 数字2桁 | その番号のリンクを開く(本文を選択しているとき。例: `03`) |
-| ↑ ↓ PageUp PageDown | スクロール |
-| k j | 1行ずつ上、下にスクロール(本文を選択しているとき) |
-| h l | 1画面分、上、下にスクロール(ページ移動。本文を選択しているとき) |
-| Ctrl+Q | 終了 |
+| Ctrl+P | Back |
+| Ctrl+N | Forward |
+| Ctrl+R | Reload |
+| Ctrl+T | Switch between body-only display and whole-page display |
+| Ctrl+L | Select the input field |
+| Ctrl+G / Ctrl+I | Toggle images ON and OFF |
+| Esc | Select the body (cancel command mode) |
+| : | Enter command mode (while the page content has focus) |
+| Two digits | Open the link with that number (while the page content has focus. e.g. `03`) |
+| ↑ ↓ PageUp PageDown | Scroll |
+| k j | Scroll up / down one line at a time (while the page content has focus) |
+| h l | Scroll up / down one screen (page movement; while the page content has focus) |
+| Ctrl+Q | Quit |
 
-### コマンドモード
+### Command mode
 
-本文を選択しているときに`:`(全角の`：`でも可)を押すか、下部バーの`[:] コマンド`をクリックすると、画面の下にコマンドの入力欄が現れます。
-入力欄の上には、コマンドの候補(`[back]` `[forward]` `[reload]` `[toggle]` `[open]` `[q]`)が並びます。
-候補をクリックすると、そのコマンドを実行します。`[open]`だけは、入力欄に`open `と入れるので、続けてURLを入力してください。
-コマンドを入力してEnterを押すと実行し、本文に戻ります。Escで取り消せます。
-入力欄(URLの入力欄)を選択しているときの`:`は、ふつうの文字として入力されます。
+While the page content has focus, press `:` (the full-width `：` also works) or click `[:] コマンド` (Command) in the bottom bar, and a command input field appears at the bottom of the screen.
+Above the input field, command suggestions (`[back]` `[forward]` `[reload]` `[toggle]` `[open]` `[q]`) are listed.
+Clicking a candidate runs that command. Only `[open]` puts `open ` in the input field, so continue by typing a URL.
+Type a command and press Enter to run it and return to the body. Esc cancels.
+While the input field (URL input field) has focus, `:` is entered as an ordinary character.
 
-| コマンド | 操作 |
+| Command | Action |
 |---|---|
-| `:q` / `:quit` | 終了 |
-| `:back` | 戻る |
-| `:forward` | 進む |
-| `:reload` | 再読込 |
-| `:toggle` | 本文だけの表示と、ページ全体の表示を切り替え |
-| `:open URL` / `:o URL` | URLを開く |
-| `:番号` | その番号のリンクを開く(例: `:3`) |
-| `:submit` / `:submit N` | 最初の(N番目の)フォームを送信する |
-| `:fill F番号 値` | フォームの欄に値を入れる(例: `:fill F1 python`) |
+| `:q` / `:quit` | Quit |
+| `:back` | Back |
+| `:forward` | Forward |
+| `:reload` | Reload |
+| `:toggle` | Switch between body-only display and whole-page display |
+| `:open URL` / `:o URL` | Open a URL |
+| `:number` | Open the link with that number (e.g. `:3`) |
+| `:submit` / `:submit N` | Submit the first (N-th) form |
+| `:fill Fnumber value` | Put a value in a form field (e.g. `:fill F1 python`) |
 
-存在しないコマンドや、引数を取らないコマンドに引数を付けた場合は、エラーを表示します。
+An error is shown for a command that does not exist, or for a command that takes no arguments but is given one.
 
-### フォーム
+### Forms
 
-`<form>`の中の入力欄やボタンは、`[F1]`、`[F2]`…のように番号を付け、下線付きで表示します。番号はリンクと同じく、表示している範囲に1から付きます。
+Input fields and buttons inside a `<form>` are numbered `[F1]`, `[F2]`, … and displayed with an underline. Like links, the numbers start from 1 within the displayed range.
 
-| 表示 | 欄 | クリックしたとき |
+| Display | Field | When clicked |
 |---|---|---|
-| `[F1]q: ____` | テキスト、パスワード(`●`で隠す)、textareaなど | 画面の下に編集行が開く。Enterで確定、Escで取り消し |
-| `[F2][x] 名前` / `[F2][ ] 名前` | チェックボックス | ON/OFFを切り替える |
-| `[F3](●) 名前` / `[F3](○) 名前` | ラジオボタン | それを選び、同じ名前の他のものを外す |
-| `[F4]名前: 項目` | 選択肢(select) | 次の項目に切り替える |
-| `[F5][送信]` | 送信ボタン | フォームを送信する |
+| `[F1]q: ____` | Text, password (hidden with `●`), textarea, etc. | An edit line opens at the bottom of the screen. Enter confirms, Esc cancels |
+| `[F2][x] name` / `[F2][ ] name` | Checkbox | Toggles ON/OFF |
+| `[F3](●) name` / `[F3](○) name` | Radio button | Selects it and deselects the others with the same name |
+| `[F4]name: item` | Choices (select) | Switches to the next item |
+| `[F5][Submit]` | Submit button | Submits the form |
 
-コマンドモードの`:fill F番号 値`でも値を入れられます。selectには、項目の値か表示名を指定します。
-`:submit`は、送信ボタンを押さずにフォームを送信します(番号を付けると、その番目のフォーム)。
-入れた値は、本文だけの表示とページ全体の表示を切り替えても残り、別のページを開くと消えます。
-`method="post"`のフォームはPOSTで、それ以外はGET(送信先のURLにクエリを付ける)で送信します。送信中は、画面の下に`送信中: URL`と表示します。
-送信ボタンに`formaction`や`formmethod`があれば、そのボタンで送信するときはそちらを使います。
-POSTの送信中は、結果が届くまで次のPOSTの送信を受け付けません(二重送信を防ぐため)。
-本文だけの表示でも、本文の外にある同じフォームの欄(hiddenの欄など)も含めて送信します。
+You can also enter values with `:fill Fnumber value` in command mode. For a select, specify the item's value or its display name.
+`:submit` submits a form without pressing a submit button (with a number, the form at that position).
+Entered values are kept when you switch between body-only display and whole-page display, and are cleared when you open another page.
+A form with `method="post"` is sent with POST; any other is sent with GET (the query is appended to the destination URL). While sending, `送信中: URL` (Sending: URL) is shown at the bottom of the screen.
+If a submit button has `formaction` or `formmethod`, those are used when submitting with that button.
+While a POST is being sent, the next POST submission is not accepted until the result arrives (to prevent double submission).
+Even in the body-only display, the fields of the same form that lie outside the body (such as hidden fields) are included in the submission.
 
-パスワードを守るため、次のようにしています。
+To protect passwords, the following measures are taken:
 
-- パスワードの欄は、本文でも編集行でも`●`で隠して表示します。
-- `:fill`ではパスワードを入れられません(入力が隠されないため)。欄をクリックして、編集行で入力してください。
-- 名前があり無効でないパスワードの欄を含むフォームは、GETでは送信しません(パスワードがURLに入り、履歴などに残るため)。
-- httpsのページから、http(暗号化されない)の送信先へは、名前があり無効でないパスワードの欄を含むフォームを送信しません。
+- Password fields are hidden with `●` in both the body and the edit line.
+- `:fill` cannot enter passwords (because the input would not be hidden). Click the field and type in the edit line.
+- A form that contains a named, non-disabled password field is not submitted with GET (the password would end up in the URL and remain in history, etc.).
+- A form that contains a named, non-disabled password field is not submitted from an https page to an http (unencrypted) destination.
 
-### 本文だけの表示
+### Body-only display
 
-ページを開くと、メニューなどを除いた本文だけを表示します。今の表示は、画面の下の`[本文のみ]`か`[ページ全体]`で分かります。
-リンクの番号は、表示している範囲に1から付くので、切り替えると変わります。
+When a page is opened, only the body is shown, without menus and the like. The current display is indicated by `[本文のみ]` (Body only) or `[ページ全体]` (Whole page) at the bottom of the screen.
+Link numbers start from 1 within the displayed range, so they change when you switch.
 
-- 見出しは`#`の数(h1が`#`、h6が`######`)と背景色で段階を表します。h1はオレンジ、h2は緑です。
-- 画面の幅に収まらない表は、1行ずつ「列名: 値」の形で表示します。
-  見出し(`th`や`caption`)のない表なら、セルの中身を順に普通の文章として表示します。
-- `#見出し`へのリンクは、取得し直さずにその位置へ移動します。移動先が本文の外にあれば、ページ全体の表示に切り替えます。
+- Headings are shown at different levels by the number of `#` (h1 is `#`, h6 is `######`) and by background color. h1 is orange and h2 is green.
+- Tables that do not fit the screen width are shown one row at a time in the form "column name: value".
+  A table without headings (`th` or `caption`) is shown as plain text, with the cell contents in order.
+- A link to `#heading` jumps to that position without fetching the page again. If the destination is outside the body, the display switches to the whole page.
 
-### 画像
+### Images
 
-kittyの画像表示の方式(Unicodeプレースホルダー)かSixelに対応したターミナルでは、
-`[画像: 説明]`の下に画像を表示します。対応しているかは、起動時に自動で調べます。
-対応していないターミナルでは、これまでどおり文字だけを表示し、画像は取得しません。
+In terminals that support kitty's image display method (Unicode placeholders) or Sixel,
+an image is shown below `[画像: 説明]` ([Image: description]). Support is detected automatically at startup.
+In terminals that do not support it, only text is shown as before, and images are not fetched.
 
-- 表示するのはPNG、JPEG、GIF(最初のコマだけ)、WebPです。SVGなどは文字だけになります。
-- 1ページで取得するのは50枚までです。5MBか2500万画素を超える画像と、縦か横が32ピクセル未満の画像は表示しません。
-- 画面の幅と、20行の高さに収まるように縮めます。表の中の画像は、表の下にまとめて表示します。
-- Ctrl+G / Ctrl+Iか`--no-images`で画像をOFFにできます。OFFの間は画像を取得しないので、画像の多いページを軽く読めます。
-  画面の下に`[画像OFF]`と表示します。もう一度Ctrl+G / Ctrl+Iを押すと、そのページの画像を改めて取得します。
+- PNG, JPEG, GIF (first frame only), and WebP are displayed. SVG and others remain text only.
+- Up to 50 images are fetched per page. Images over 5MB or 25 megapixels, and images smaller than 32 pixels in height or width, are not displayed.
+- Images are shrunk to fit the screen width and a height of 20 lines. Images inside a table are shown together below the table.
+- Ctrl+G / Ctrl+I or `--no-images` turns images OFF. While OFF, images are not fetched, which keeps image-heavy pages light.
+  `[画像OFF]` ([Images OFF]) is shown at the bottom of the screen. Pressing Ctrl+G / Ctrl+I again fetches the images of that page anew.
 
-### クッキー
+### Cookies
 
-サイトが返したクッキーを受け取り、同じサイトへのその後のリクエスト(ページ、フォームの送信、画像、リダイレクト)で送ります。ログインしたまま閲覧できます。
-標準のポリシーに従うので、別のホストには送らず、期限切れのクッキーも送りません。
+Cookies returned by a site are accepted and sent on subsequent requests to the same site (pages, form submissions, images, redirects). You can browse while staying logged in.
+It follows the standard policy, so cookies are not sent to other hosts, and expired cookies are not sent.
 
-- `Domain`属性のないクッキーはそのホストだけに送り、サブドメインには送りません。`Domain`属性を明示したクッキーは、その範囲(サブドメインを含む)に送ります。
-- `co.uk`や`com`のような公開サフィックス(主要なもののみ対応、一覧は完全ではありません)を`Domain`に指定したクッキーは受け付けません。
-- 複数のプロセスで同時に使うときは、保存のたびに、自分が変えた(追加・値の変更・削除した)クッキーだけを保存ファイルの最新の内容に反映するので、別プロセスが保存したクッキーは消えず、自分の削除も反映されます。ただし、同じクッキーを別プロセスと同時に変えた場合は、先に保存した内容が残り、後からの保存はそのクッキーには適用されません。
-- 保存先は`~/.local/share/ktb/cookies.txt`(Netscape形式)です。環境変数`KTB_COOKIE_FILE`にパスを指定すると、そのファイルを使います。
-- 期限のないセッションクッキーも保存するので、再起動してもログインが残ります。
-- 保存ファイルの権限は、自分だけが読み書きできる`0600`にします。
-- 削除したいときは、このファイルを消してください。
-- 保存や読み込みに失敗しても閲覧は続けられます(その場合、クッキーは起動中だけ保持されます)。
-- クッキーの一覧表示や編集の機能はありません。
+- A cookie without a `Domain` attribute is sent only to that host, not to subdomains. A cookie with an explicit `Domain` attribute is sent to that scope (including subdomains).
+- Cookies whose `Domain` is set to a public suffix such as `co.uk` or `com` (only the major ones are supported; the list is not complete) are rejected.
+- When used by several processes at the same time, each save reflects only the cookies you changed (added, changed in value, or deleted) onto the latest contents of the save file, so cookies saved by another process are not lost and your own deletions are reflected. However, if you change the same cookie at the same time as another process, the content saved first remains, and the later save is not applied to that cookie.
+- The save location is `~/.local/share/ktb/cookies.txt` (Netscape format). If you set a path in the environment variable `KTB_COOKIE_FILE`, that file is used.
+- Session cookies with no expiry are also saved, so you stay logged in after a restart.
+- The save file's permissions are set to `0600`, readable and writable only by you.
+- To delete cookies, remove this file.
+- Browsing continues even if saving or loading fails (in that case, cookies are kept only while running).
+- There is no feature to list or edit cookies.
 
-## 設定
+## Configuration
 
-設定ファイルは`~/.config/ktb/config.toml`です(環境変数`XDG_CONFIG_HOME`があれば`$XDG_CONFIG_HOME/ktb/config.toml`、環境変数`KTB_CONFIG_FILE`にパスを指定すればそのファイル)。ファイルがなくても動きます。
+The configuration file is `~/.config/ktb/config.toml` (`$XDG_CONFIG_HOME/ktb/config.toml` if the environment variable `XDG_CONFIG_HOME` is set, or the file at the path given in the environment variable `KTB_CONFIG_FILE`). KTB works without the file.
 
 ```toml
 [ui]
 language = "ja"
 ```
 
-表示言語は`en`(英語)、`ja`(日本語)、`zh`(中国語)、`ko`(韓国語)に対応しています。
-`language`を省略したときは、次の順に調べて決めます。どれも分からなければ`en`です。
+The display language can be `en` (English), `ja` (Japanese), `zh` (Chinese), or `ko` (Korean).
+When `language` is omitted, it is decided by checking the following in order. If none of them is available, it is `en`.
 
-1. 設定ファイルの`[ui] language`
-2. 環境変数(`LANGUAGE`、`LC_ALL`、`LC_MESSAGES`、`LANG`の順)
-3. OSのロケール
+1. `[ui] language` in the configuration file
+2. Environment variables (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, then `LANG`)
+3. The OS locale
 
-## 制限
+## Limitations
 
-- 開けるのはhttpとhttpsの、HTMLとプレーンテキストだけです(5MBまで)。
-- HTTPSの証明書は、[truststore](https://truststore.readthedocs.io/)を使い、OSの証明書ストアで検証します。
-- CSS、JavaScript、ページ内検索には対応していません。
-- フォームの送信は`application/x-www-form-urlencoded`だけです。`multipart/form-data`などを指定したフォームも、この形式で送ります。
-- ファイルを選ぶ欄、リセットボタン、`type="button"`のボタンには対応していません。
-- POSTで開いたページを再読込すると、同じURLをGETで取得し直します。
-- `<form>`の外にある入力欄(`form`属性での関連付けを含む)は、フォームの欄として扱いません。
-- textareaの編集は1行の入力になります(編集行では改行を入れられません)。
-- 複数選択のセレクト(`select multiple`)は編集できません。既定の選択状態のままなら送信できます。
-- `input type="image"`のボタンは、`name=value`として送ります(クリックした位置のx/y座標は送りません)。
-- 欄(500個まで)や選択肢(1つのselectに1000個まで)が多すぎて読み切れなかったフォームは、送信しません。
+- Only HTML and plain text over http and https can be opened (up to 5MB).
+- HTTPS certificates are verified against the OS certificate store using [truststore](https://truststore.readthedocs.io/).
+- CSS, JavaScript, and in-page search are not supported.
+- Form submission uses only `application/x-www-form-urlencoded`. Forms that specify `multipart/form-data` or the like are also sent in this format.
+- File-selection fields, reset buttons, and `type="button"` buttons are not supported.
+- Reloading a page that was opened with POST fetches the same URL again with GET.
+- Input fields outside a `<form>` (including those associated through the `form` attribute) are not treated as form fields.
+- Editing a textarea is single-line input (line breaks cannot be entered in the edit line).
+- Multiple-selection selects (`select multiple`) cannot be edited. They can be submitted as long as the default selection is left as is.
+- An `input type="image"` button is sent as `name=value` (the x/y coordinates of the click are not sent).
+- A form with too many fields (over 500) or choices (over 1000 in one select) to read completely is not submitted.
 
-## 開発
+## Development
 
 ```sh
 uv run pytest
-just test   # justを使う場合
+just test   # if you use just
 ```
 
-- `ktb.py`: 起動用のファイル。
-- `tui_browser/browser_core.py`: HTMLの解析、URLの解決、履歴。画面と通信には依存しません。
-- `tui_browser/i18n.py`: 表示言語の決定と、文言の翻訳(en/ja/zh/ko)。
-- `tui_browser/installer.py`: `ktb`コマンドのインストール。
-- `tui_browser/app.py`: 画面(Textual)、通信(urllib.request)、画像(Pillowと[textual-image](https://github.com/lnqs/textual-image))。
+- `ktb.py`: the launch file.
+- `tui_browser/browser_core.py`: HTML parsing, URL resolution, history. Independent of the screen and networking.
+- `tui_browser/i18n.py`: display language detection and UI strings (en/ja/zh/ko).
+- `tui_browser/installer.py`: installation of the `ktb` command.
+- `tui_browser/app.py`: the screen (Textual), networking (urllib.request), and images (Pillow and [textual-image](https://github.com/lnqs/textual-image)).
 
-テストは外部のサイトに接続しません。
+The tests do not connect to external sites.

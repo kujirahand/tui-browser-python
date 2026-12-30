@@ -46,6 +46,10 @@ def image_bytes(size, mode="RGB", color="red", format="PNG", **options):
     return buffer.getvalue()
 
 
+def refresh_page(content):
+    return f'<html><head><meta http-equiv="Refresh" content="{content}"></head><body>'.encode()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -98,6 +102,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(b"<p>cookie=" + cookie.encode() + b"</p>")
             case "/cookie-redirect":
                 self.reply(status=302, Location="/cookie-show", Set_Cookie="hop=1; Path=/")
+            case "/refresh":
+                self.reply(refresh_page("0; url=/dir/refreshed"))
+            case "/dir/refreshed":
+                self.reply(b"<p>refreshed</p>")
+            case "/refresh-chain":
+                self.reply(refresh_page("0;URL='/refresh-chain-2'"))
+            case "/refresh-chain-2":
+                self.reply(refresh_page("0;url=&quot;/dir/refreshed&quot;"))
+            case "/refresh-self":
+                self.reply(refresh_page("0;url=/refresh-self#top"))
+            case "/refresh-a":
+                self.reply(refresh_page("0;url=/refresh-b") + b"<p>page-a</p>")
+            case "/refresh-b":
+                self.reply(refresh_page("0;url=/refresh-a") + b"<p>page-b</p>")
+            case "/refresh-slow":
+                self.reply(refresh_page("5;url=/dir/refreshed") + b"<p>wait</p>")
+            case "/refresh-js":
+                self.reply(refresh_page("0;url=javascript:alert(1)") + b"<p>stay</p>")
+            case "/refresh-file":
+                self.reply(refresh_page("0;url=file:///etc/passwd") + b"<p>stay</p>")
             case "/slow":
                 time.sleep(1)
             case "/drip":
@@ -120,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(b"<p>" + content_type.encode() + b" " + body + b"</p>")
             case "/post-redirect":
                 self.reply(status=303, Location="/dir/final")
+            case "/refresh-post":
+                self.reply(refresh_page("0; url=/dir/refreshed"))
             case "/login":
                 self.reply(status=303, Location="/cookie-show", Set_Cookie="session=s1; Path=/")
             case _:
@@ -173,6 +199,47 @@ def test_fetch_page_post(server):
     assert fetch_page_post(server + "/post-redirect", b"x=1").url == server + "/dir/final"
     with pytest.raises(FetchError, match="404"):
         fetch_page_post(server + "/sjis", b"")
+
+
+def test_fetch_follows_meta_refresh(server):
+    page = fetch_page(server + "/refresh")
+    assert page.url == server + "/dir/refreshed"
+    assert page.blocks[0].text == "refreshed"
+
+
+def test_fetch_follows_chained_meta_refresh(server):
+    page = fetch_page(server + "/refresh-chain")
+    assert page.url == server + "/dir/refreshed"
+    assert page.blocks[0].text == "refreshed"
+
+
+def test_meta_refresh_loop_does_not_hang(server):
+    # 自分自身へのrefreshはたどらない
+    assert fetch_page(server + "/refresh-self").url == server + "/refresh-self"
+    # 循環は回数の上限で止まる。初回+5回=6回取得し、6回目(a,b,a,b,a,b の b)のページが返る
+    page = fetch_page(server + "/refresh-a")
+    assert page.url == server + "/refresh-b"
+    assert page.blocks[0].text == "page-b"
+
+
+def test_meta_refresh_after_post_is_followed_with_get(server):
+    # 遷移先は do_GET だけが応答する。POSTのまま送れば404になる
+    page = fetch_page_post(server + "/refresh-post", b"x=1")
+    assert page.url == server + "/dir/refreshed"
+    assert page.blocks[0].text == "refreshed"
+
+
+def test_meta_refresh_with_delay_is_not_followed(server):
+    page = fetch_page(server + "/refresh-slow")
+    assert page.url == server + "/refresh-slow"
+    assert page.blocks[0].text == "wait"
+
+
+def test_meta_refresh_to_unsafe_scheme_is_not_followed(server):
+    for path in ("/refresh-js", "/refresh-file"):
+        page = fetch_page(server + path)
+        assert page.url == server + path
+        assert page.blocks[0].text == "stay"
 
 
 def test_cookie_is_sent_on_next_request(server):
@@ -2113,11 +2180,16 @@ def header(app):
 
 async def test_header_shows_title_and_url(app):
     async with app.run_test(size=(100, 20)) as pilot:
-        assert header(app) == "Mini Browser | URLを入力してください"
+        assert header(app) == "KTB | URLを入力してください"
         await visit(pilot, A)
         assert header(app) == f"A | {A}"
         assert status(app) == "A — リンク3件"  # 状態の表示は変わらない
         assert any(f"A | {A}" in line for line in screen_lines(app))
+
+
+async def test_app_title_is_ktb(app):
+    async with app.run_test() as pilot:
+        assert app.title == "KTB"
 
 
 async def test_header_without_title(web):

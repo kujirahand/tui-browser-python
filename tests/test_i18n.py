@@ -251,7 +251,7 @@ async def test_app_status_and_header_follow_language():
     async with app.run_test(size=(120, 20)) as pilot:
         await pilot.pause()
         assert str(app.query_one("#status").content) == "Enter a URL and press Enter"
-        assert str(app.query_one("#header").content) == "Mini Browser | Enter a URL"
+        assert str(app.query_one("#header").content) == "KTB | Enter a URL"
 
 
 async def test_app_reads_language_from_config(tmp_path, monkeypatch):

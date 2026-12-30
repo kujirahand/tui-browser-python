@@ -177,6 +177,83 @@ def resolve_link(base_url: str, href: str) -> str:
     return normalize_url(joined)
 
 
+class _MetaRefreshScanner(HTMLParser):
+    """<meta http-equiv="refresh">のcontent属性を、出現順に集める。<noscript>の中も対象にし、<template>の中は除く。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.contents: list[str] = []
+        self._template_depth = 0
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "template" and self._template_depth > 0:
+            self._template_depth -= 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            self._template_depth += 1
+            return
+        if tag != "meta" or self._template_depth > 0:
+            return
+        values = {name: value or "" for name, value in attrs}
+        if values.get("http-equiv", "").strip().lower() == "refresh" and "content" in values:
+            self.contents.append(values["content"])
+
+
+_REFRESH_CONTENT = re.compile(r"\s*(\d+(?:\.\d*)?|\.\d+)\s*(?:[;,\s]\s*(.*))?\Z", re.DOTALL)
+_REFRESH_URL_PREFIX = re.compile(r"url\s*=\s*", re.IGNORECASE)
+
+
+_DEFAULT_PORT_SUFFIX = {"http": ":80", "https": ":443"}
+
+
+def _without_default_port(url: str) -> str:
+    """http の :80、https の :443 を取り除いたURLを返す(自己参照の比較用)。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    suffix = _DEFAULT_PORT_SUFFIX.get(parts.scheme.lower())
+    # IPv6の"[::1]:443"は末尾が":443"、"[::443]"は末尾が"]"なので、末尾一致で区別できる
+    if suffix and parts.netloc.endswith(suffix):
+        return urlunsplit(parts._replace(netloc=parts.netloc[: -len(suffix)]))
+    return url
+
+
+def meta_refresh_url(html: str, base_url: str) -> str | None:
+    """遅延0の<meta http-equiv="refresh">が指す、移動先の絶対URLを返す。
+
+    移動先がない、遅延が0でない、URLが開けない、自分自身を指す場合はNone。
+    """
+    scanner = _MetaRefreshScanner()
+    scanner.feed(html)
+    scanner.close()
+    own_url = _without_default_port(urldefrag(base_url).url)
+    for content in scanner.contents:
+        matched = _REFRESH_CONTENT.match(content)
+        # floatだと極小の正の遅延が0.0になるため、数字がすべて0かどうかで判定する
+        if matched is None or matched.group(1).replace(".", "").strip("0"):
+            continue
+        target = (matched.group(2) or "").strip()
+        target = _REFRESH_URL_PREFIX.sub("", target, count=1) if target[:3].lower() == "url" else target
+        target = target.strip()
+        if target[:1] in ("'", '"'):
+            quote = target[0]
+            target = target[1:]
+            if target.endswith(quote):
+                target = target[:-1]
+            target = target.strip()
+        if not target:
+            continue
+        try:
+            resolved = resolve_link(base_url, target)
+        except InvalidURLError:
+            continue
+        if _without_default_port(urldefrag(resolved).url) != own_url:
+            return resolved
+    return None
+
+
 def is_same_page_link(page_url: str, link_url: str) -> bool:
     """link_urlが、表示中のページの中の位置(#見出し)を指すかを返す。"""
     link_base, fragment = urldefrag(link_url)

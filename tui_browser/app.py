@@ -58,6 +58,7 @@ from tui_browser.browser_core import (
     format_field_text,
     is_same_page_link,
     link_number_from_input,
+    meta_refresh_url,
     normalize_url,
     parse_html,
     parse_plain_text,
@@ -283,6 +284,10 @@ class _SavingCookieProcessor(urllib.request.HTTPCookieProcessor):
     https_response = http_response
 
 
+# <meta http-equiv="refresh">をたどる回数の上限(循環で止まらなくなるのを防ぐ)
+MAX_META_REFRESHES = 5
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """リダイレクト先もhttpとhttpsだけに限る。"""
 
@@ -324,19 +329,25 @@ def _fetch_document(
     timeout: float,
     max_bytes: int,
 ) -> Page:
-    response = _download(
-        url,
-        accept="text/html,application/xhtml+xml,text/plain;q=0.8",
-        content_types=(*_HTML_TYPES, "text/plain"),
-        timeout=timeout,
-        max_bytes=max_bytes,
-        method=method,
-        data=data,
-        content_type=content_type,
-    )
-    text = decode_body(response.body, response.headers.get_content_charset())
-    if response.content_type == "text/plain":
-        return parse_plain_text(text, response.url)
+    for hops in range(MAX_META_REFRESHES + 1):
+        response = _download(
+            url,
+            accept="text/html,application/xhtml+xml,text/plain;q=0.8",
+            content_types=(*_HTML_TYPES, "text/plain"),
+            timeout=timeout,
+            max_bytes=max_bytes,
+            method=method,
+            data=data,
+            content_type=content_type,
+        )
+        text = decode_body(response.body, response.headers.get_content_charset())
+        if response.content_type == "text/plain":
+            return parse_plain_text(text, response.url)
+        refresh_url = meta_refresh_url(text, response.url) if hops < MAX_META_REFRESHES else None
+        if refresh_url is None:
+            break
+        # meta refreshは、POSTで送った場合でもGETで開き直す
+        url, method, data, content_type = refresh_url, "GET", None, None
     return parse_html(text, response.url)
 
 
@@ -1060,7 +1071,7 @@ _COMMAND_CHIPS = ("back", "forward", "reload", "toggle", "open", "q")
 
 
 class MiniBrowser(App[None]):
-    TITLE = "Mini Browser"
+    TITLE = "KTB"
     ENABLE_COMMAND_PALETTE = False  # Ctrl+Pを「戻る」に使う
 
     CSS = """

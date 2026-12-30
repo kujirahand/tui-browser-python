@@ -146,10 +146,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "ja": "[q] 終了", "en": "[q] Quit", "zh": "[q] 退出", "ko": "[q] 종료",
     },
     "header.empty": {
-        "ja": "Mini Browser | URLを入力してください",
-        "en": "Mini Browser | Enter a URL",
-        "zh": "Mini Browser | 请输入网址",
-        "ko": "Mini Browser | URL을 입력하세요",
+        "ja": "KTB | URLを入力してください",
+        "en": "KTB | Enter a URL",
+        "zh": "KTB | 请输入网址",
+        "ko": "KTB | URL을 입력하세요",
     },
     "address.placeholder": {
         "ja": "URL、検索語句、またはリンクの番号",
