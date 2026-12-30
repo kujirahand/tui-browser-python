@@ -31,7 +31,7 @@ from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.content import Content
 from textual.content import Span as StyleSpan
-from textual.events import Event, Key, Paste, Resize
+from textual.events import DescendantBlur, Event, Key, Paste, Resize
 from textual.message import Message
 from textual.style import Style
 from textual.widget import Widget
@@ -691,6 +691,10 @@ class MiniBrowser(App[None]):
     #mode { width: auto; text-style: bold; }
     #status { width: 1fr; height: 1; padding: 0 1; }
     #status.error { background: $error; color: $text; }
+    #command-line { height: 1; display: none; }
+    #command-line.active { display: block; }
+    #command-prompt { width: 1; }
+    #command { width: 1fr; height: 1; border: none; padding: 0; }
     """
 
     # 入力欄で文字を打っている間も効くよう、priorityを付ける
@@ -759,6 +763,9 @@ class MiniBrowser(App[None]):
         with Horizontal(id="bar"):
             yield Static("", id="mode", markup=False)
             yield Static("URLを入力してEnterを押してください", id="status", markup=False)
+        with Horizontal(id="command-line"):
+            yield Static(":", id="command-prompt", markup=False)
+            yield Input(id="command")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -792,7 +799,9 @@ class MiniBrowser(App[None]):
             return False
         if not event.is_printable:
             return False
-        if event.character in _VI_KEYS:
+        if event.character in (":", "："):
+            self._enter_command_mode()
+        elif event.character in _VI_KEYS:
             self.action_scroll_body(_VI_KEYS[event.character])
         elif event.character.isdecimal():
             self.action_focus_address()
@@ -802,6 +811,10 @@ class MiniBrowser(App[None]):
         return True
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "command":
+            self.action_focus_body()  # 入力欄を隠してから実行する
+            self._execute_command(event.value)
+            return
         number = link_number_from_input(event.value)
         if number is None:
             self._open_input(event.value)
@@ -842,6 +855,7 @@ class MiniBrowser(App[None]):
             self._show_summary()
 
     def action_focus_address(self) -> None:
+        self._leave_command_mode()
         self._address_focused_while_loading = True
         address = self.query_one("#address", Input)
         # address.focus()と違ってすぐに移るので、続けて届いたキーも入力欄に送られる
@@ -849,11 +863,63 @@ class MiniBrowser(App[None]):
         address.select_all()
 
     def action_focus_body(self) -> None:
+        self._leave_command_mode()
         self.screen.set_focus(self.query_one(Body))
 
     def action_scroll_body(self, direction: str) -> None:
         body = self.query_one("#body", VerticalScroll)
         getattr(body, f"scroll_{direction}")(animate=False)
+
+    # コマンドモード
+
+    def _enter_command_mode(self) -> None:
+        self.query_one("#command-line").add_class("active")
+        # action_focus_addressと同じく、続けて届いたキーもコマンド入力欄に送られる
+        self.screen.set_focus(self.query_one("#command", Input))
+
+    def _leave_command_mode(self) -> None:
+        self.query_one("#command-line").remove_class("active")
+        self.query_one("#command", Input).value = ""
+
+    def on_descendant_blur(self, event: DescendantBlur) -> None:
+        # Esc以外(Tab、クリックなど)で抜けたときも、入力欄を隠す
+        if event.widget.id == "command":
+            self._leave_command_mode()
+
+    def _execute_command(self, text: str) -> None:
+        """「:」のあとに入力されたコマンドを実行する。"""
+        text = text.strip()
+        if text.startswith((":", "：")):
+            text = text[1:].strip()
+        if not text:
+            return
+        number = link_number_from_input(text)
+        if number is not None:
+            self.action_open_link(number)
+            return
+        name, *rest = text.split(maxsplit=1)
+        argument = rest[0].strip() if rest else ""
+        if name in ("open", "o"):
+            if argument:
+                self._open_input(argument)
+            else:
+                self._show_status(f"URLを指定してください: {name} <URL>", error=True)
+            return
+        actions = {
+            "q": self.exit,  # action_quitはasyncなので、直接は呼べない
+            "quit": self.exit,
+            "back": self.action_back,
+            "forward": self.action_forward,
+            "reload": self.action_reload,
+            "toggle": self.action_toggle_view,
+        }
+        action = actions.get(name)
+        if action is None:
+            self._show_status(f"不明なコマンドです: {text}", error=True)
+        elif argument:
+            self._show_status(f"{name}には引数を付けられません: {text}", error=True)
+        else:
+            action()
 
     # ページの取得
 
@@ -878,11 +944,14 @@ class MiniBrowser(App[None]):
         self._navigation = navigation
         self._address_at_request = self.query_one("#address", Input).value
         self._address_focused_while_loading = False
-        self._address_focused_at_load = isinstance(self.focused, Input)
+        self._address_focused_at_load = self._address_has_focus()
         self._show_status(f"取得中: {url}")
         # Textualのスレッドワーカーは終了時に通信の完了を待つため、
         # すぐに終了できるデーモンスレッドを使う
         threading.Thread(target=self._fetch, args=(self._request_id, url), daemon=True).start()
+
+    def _address_has_focus(self) -> bool:
+        return self.focused is not None and self.focused.id == "address"
 
     def _fetch(self, request_id: int, url: str) -> None:
         """別スレッドで動く。画面には触れず、結果をメッセージで送る。"""
@@ -914,13 +983,15 @@ class MiniBrowser(App[None]):
         self._go_to_fragment(urldefrag(page.url).fragment)
         self.query_one(Body).can_focus = True
         address = self.query_one("#address", Input)
+        # コマンドを入力中なら、内容もフォーカスもそのまま残す
+        command_active = self.query_one("#command-line").has_class("active")
         # 取得中に入力を始めていたら、その内容とフォーカスを残す
         if address.value == self._address_at_request:
             address.value = page.url
             address.select_all()
             # 取得中にクリックやTabで入力欄に移った場合も、フォーカスを残す
-            moved_to_address = not self._address_focused_at_load and isinstance(self.focused, Input)
-            if not (self._address_focused_while_loading or moved_to_address):
+            moved_to_address = not self._address_focused_at_load and self._address_has_focus()
+            if not (command_active or self._address_focused_while_loading or moved_to_address):
                 self.action_focus_body()
         self._show_summary()
 
