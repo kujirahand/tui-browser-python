@@ -2113,11 +2113,16 @@ def header(app):
 
 async def test_header_shows_title_and_url(app):
     async with app.run_test(size=(100, 20)) as pilot:
-        assert header(app) == "Mini Browser | URLを入力してください"
+        assert header(app) == "KTB | URLを入力してください"
         await visit(pilot, A)
         assert header(app) == f"A | {A}"
         assert status(app) == "A — リンク3件"  # 状態の表示は変わらない
         assert any(f"A | {A}" in line for line in screen_lines(app))
+
+
+async def test_app_title_is_ktb(app):
+    async with app.run_test() as pilot:
+        assert app.title == "KTB"
 
 
 async def test_header_without_title(web):

@@ -1055,11 +1055,11 @@ _NAV_BUTTONS = (
 
 # コマンドモードで見せる候補。openだけは、続けてURLを打てるよう入力欄に残す
 _COMMAND_CHIPS = ("back", "forward", "reload", "toggle", "open", "q")
-_HEADER_EMPTY = "Mini Browser | URLを入力してください"
+_HEADER_EMPTY = "KTB | URLを入力してください"
 
 
 class MiniBrowser(App[None]):
-    TITLE = "Mini Browser"
+    TITLE = "KTB"
     ENABLE_COMMAND_PALETTE = False  # Ctrl+Pを「戻る」に使う
 
     CSS = """
