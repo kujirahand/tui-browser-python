@@ -1,7 +1,7 @@
-# tui-browser-python
+# KTB - Kujirahand Tui Browser
 
-`ktb`(kujirahand tui browser)は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
-Windows、macOS、Linuxで動くように作っています。
+`ktb`は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
+Pythonが動作する環境(Windows、macOS、Linux)で動くように作っています。
 
 > 書籍掲載時のバージョンは、[こちら](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1)から確認できます。
 > TUIではなくGUIの自作ブラウザは、[アサガオ](https://github.com/kujirahand/asagao-browser)にあります。
