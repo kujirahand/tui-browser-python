@@ -1490,7 +1490,7 @@ class _PageBuilder:
                 return
             self._links.append(self._link_target)
             self._link_number = len(self._links)
-            text = f"[{self._link_number}]{content}"
+            text = f"[{self._link_number:02d}]{content}"
         self._append(text)
 
     def _append(self, text: str) -> None:
