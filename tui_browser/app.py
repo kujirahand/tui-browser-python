@@ -31,7 +31,7 @@ from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.content import Content
 from textual.content import Span as StyleSpan
-from textual.events import Resize
+from textual.events import Event, Key, Paste, Resize
 from textual.message import Message
 from textual.style import Style
 from textual.widget import Widget
@@ -671,6 +671,14 @@ ImageFetcher = Callable[[str], PILImage.Image]
 _IMAGE_REDRAW_SECONDS = 0.1  # 続けて届いた画像を、まとめて表示する間隔
 
 
+# 行は画面の幅で折り返され、横には動かせないので、hとlは1画面ずつの移動に使う
+_VI_KEYS = {"j": "down", "k": "up", "h": "page_up", "l": "page_down"}
+
+
+class Body(VerticalScroll, inherit_bindings=False):
+    """本文の領域。矢印キーなどはアプリの割り当てに任せ、親クラスの割り当ては引き継がない。"""
+
+
 class MiniBrowser(App[None]):
     TITLE = "Mini Browser"
     ENABLE_COMMAND_PALETTE = False  # Ctrl+Pを「戻る」に使う
@@ -693,10 +701,13 @@ class MiniBrowser(App[None]):
         Binding("ctrl+t", "toggle_view", "本文/全体", priority=True),
         Binding("ctrl+l", "focus_address", "入力欄", priority=True),
         Binding("ctrl+q", "quit", "終了", priority=True),
+        Binding("escape", "focus_body", show=False, priority=True),
         Binding("up", "scroll_body('up')", show=False),
         Binding("down", "scroll_body('down')", show=False),
         Binding("pageup", "scroll_body('page_up')", show=False),
         Binding("pagedown", "scroll_body('page_down')", show=False),
+        Binding("home", "scroll_body('home')", show=False),
+        Binding("end", "scroll_body('end')", show=False),
     ]
 
     class FetchFinished(Message):
@@ -732,6 +743,8 @@ class MiniBrowser(App[None]):
         self._request_id = 0
         self._navigation = Navigation.VISIT
         self._address_at_request = ""
+        self._address_focused_while_loading = False
+        self._address_focused_at_load = False
         self._image_support = image_support  # Noneなら、画像は取得も表示もしない
         self._image_fetcher = image_fetcher
         self._images: dict[str, PILImage.Image] = {}  # 開いているページの、取得した画像
@@ -740,8 +753,8 @@ class MiniBrowser(App[None]):
 
     def compose(self) -> ComposeResult:
         yield Input(placeholder="URL、またはリンクの番号", id="address")
-        # 本文はフォーカスを受け取らない。常に入力欄へ番号を打てるようにする
-        with VerticalScroll(id="body", can_focus=False):
+        # 最初のページを開くまで、本文はフォーカスを受け取らない
+        with Body(id="body", can_focus=False):
             yield PageView(self._image_support)
         with Horizontal(id="bar"):
             yield Static("", id="mode", markup=False)
@@ -757,6 +770,37 @@ class MiniBrowser(App[None]):
 
     # 操作
 
+    async def on_event(self, event: Event) -> None:
+        # 本文が受け取ってから入力欄に移ると、その間に届いたEnterなどが本文に送られてしまう。
+        # そのため、フォーカスのある部品に送られる前に、ここで移す
+        if (
+            isinstance(event, (Key, Paste))
+            and not event.is_forwarded
+            and isinstance(self.focused, Body)
+            and self._handle_body_input(event)
+        ):
+            return
+        await super().on_event(event)
+
+    def _handle_body_input(self, event: Key | Paste) -> bool:
+        """本文にフォーカスがあるときの入力。ここで処理が済めばTrue。
+
+        番号と貼り付けは、内容をすべて選択した入力欄に送り、置き換えさせる。
+        """
+        if isinstance(event, Paste):
+            self.action_focus_address()
+            return False
+        if not event.is_printable:
+            return False
+        if event.character in _VI_KEYS:
+            self.action_scroll_body(_VI_KEYS[event.character])
+        elif event.character.isdecimal():
+            self.action_focus_address()
+            return False
+        else:
+            self._show_status("URLを入力するには、Ctrl+Lを押してください")
+        return True
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         number = link_number_from_input(event.value)
         if number is None:
@@ -771,6 +815,7 @@ class MiniBrowser(App[None]):
         elif is_same_page_link(self.page.url, url):
             # 取得し直さず、履歴にも追加しない
             if self._go_to_fragment(urldefrag(url).fragment):
+                self.action_focus_body()
                 self._show_status(f"[{number}]の位置に移動しました")
             else:
                 message = f"[{number}]の移動先が、このページの中に見つかりません"
@@ -797,9 +842,14 @@ class MiniBrowser(App[None]):
             self._show_summary()
 
     def action_focus_address(self) -> None:
+        self._address_focused_while_loading = True
         address = self.query_one("#address", Input)
-        address.focus()
+        # address.focus()と違ってすぐに移るので、続けて届いたキーも入力欄に送られる
+        self.screen.set_focus(address)
         address.select_all()
+
+    def action_focus_body(self) -> None:
+        self.screen.set_focus(self.query_one(Body))
 
     def action_scroll_body(self, direction: str) -> None:
         body = self.query_one("#body", VerticalScroll)
@@ -827,6 +877,8 @@ class MiniBrowser(App[None]):
         self._request_id += 1
         self._navigation = navigation
         self._address_at_request = self.query_one("#address", Input).value
+        self._address_focused_while_loading = False
+        self._address_focused_at_load = isinstance(self.focused, Input)
         self._show_status(f"取得中: {url}")
         # Textualのスレッドワーカーは終了時に通信の完了を待つため、
         # すぐに終了できるデーモンスレッドを使う
@@ -860,11 +912,16 @@ class MiniBrowser(App[None]):
         self._requested_images = set()
         self._show_view(page.main or page)
         self._go_to_fragment(urldefrag(page.url).fragment)
+        self.query_one(Body).can_focus = True
         address = self.query_one("#address", Input)
-        # 取得中に入力を始めていたら、その内容を残す
+        # 取得中に入力を始めていたら、その内容とフォーカスを残す
         if address.value == self._address_at_request:
             address.value = page.url
-            address.select_all()  # 続けて番号を打てば置き換わる
+            address.select_all()
+            # 取得中にクリックやTabで入力欄に移った場合も、フォーカスを残す
+            moved_to_address = not self._address_focused_at_load and isinstance(self.focused, Input)
+            if not (self._address_focused_while_loading or moved_to_address):
+                self.action_focus_body()
         self._show_summary()
 
     # 画像の取得
