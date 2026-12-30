@@ -31,11 +31,11 @@ from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.content import Content
 from textual.content import Span as StyleSpan
-from textual.events import DescendantBlur, Event, Key, Paste, Resize
+from textual.events import Click, DescendantBlur, Event, Key, Paste, Resize
 from textual.message import Message
 from textual.style import Style
 from textual.widget import Widget
-from textual.widgets import Footer, Input, Static
+from textual.widgets import Input, Static
 
 from tui_browser.browser_core import (
     Block,
@@ -292,17 +292,30 @@ _HEADING_STYLES = [
 ]
 # ANSIカラーなので、実際の色は端末のパレットで決まる(rgbの値は(0, 0, 255)のまま)
 _LINK_COLOR = Color.parse("ansi_bright_blue")
+# リンク番号「[NN]」は、黄色背景・白文字・太字のバッジにして目立たせる
+_LINK_BADGE_STYLE = Style(
+    foreground=Color.parse("#ffffff"), background=Color.parse("#ffff00"), bold=True
+)
 _QUOTE_BAR = "│ "
 _COLUMN_SEPARATOR = " │ "
 _MIN_TEXT_WIDTH = 4
 
 
-def render_spans(spans: tuple[Span, ...], base: Style = Style()) -> Content:
+def render_spans(
+    spans: tuple[Span, ...], base: Style = Style(), badged: set[int] | None = None
+) -> Content:
     """リンクに青文字と下線とクリックの動作を付ける。
 
     文字色が既に決まっている文字(見出しなど)は、青が背景と合わないことがあるため、
-    文字色を変えず下線だけにする。
+    文字色を変えず下線だけにする。先頭のリンク番号「[NN]」だけは、見出しの中でも
+    バッジの色にする。
+
+    badgedは、既に現れたリンクの番号。リンクが複数のブロックにまたがると、後ろの
+    ブロックの本文が偶然「[NN]」で始まることがあるため、バッジは最初に現れたSpanに
+    だけ付ける。ページ全体で共有するときに渡し、省略するとこの呼び出しの中だけで判定する。
     """
+    if badged is None:
+        badged = set()
     parts = []
     for span in spans:
         style = base
@@ -310,7 +323,16 @@ def render_spans(spans: tuple[Span, ...], base: Style = Style()) -> Content:
             if base.foreground is None:
                 style += Style(foreground=_LINK_COLOR)
             style += Style(underline=True)
-            style += Style.from_meta({"@click": f"app.open_link({span.link})"})
+            click = Style.from_meta({"@click": f"app.open_link({span.link})"})
+            style += click
+            number = f"[{span.link:02d}]"
+            first = span.link not in badged
+            badged.add(span.link)
+            if first and span.text.startswith(number):
+                # 番号部分は下線なしのバッジにし、残りは従来のリンクの装飾にする
+                parts.append((number, base + _LINK_BADGE_STYLE + click))
+                parts.append((span.text[len(number) :], style))
+                continue
         parts.append((span.text, style))
     # ページの文字列はマークアップとして解釈させない(assembleは解釈しない)
     return Content.assemble(*parts)
@@ -351,8 +373,10 @@ def _nest_prefix(nest: tuple[Nest, ...], width: int) -> str:
     return "".join(_QUOTE_BAR if item is Nest.QUOTE else "  " for item in nest[-limit:])
 
 
-def render_block(block: Block, width: int) -> list[Content]:
-    """1つのブロックを、折り返し済みの行にする。"""
+def render_block(block: Block, width: int, badged: set[int] | None = None) -> list[Content]:
+    """1つのブロックを、折り返し済みの行にする。badgedはrender_spansと同じ。"""
+    if badged is None:
+        badged = set()
     base = Style()
     marker = ""
     nest = block.nest
@@ -366,10 +390,10 @@ def render_block(block: Block, width: int) -> list[Content]:
     prefix = _nest_prefix(nest, width)
     text_width = max(width - cell_len(prefix) - cell_len(marker), _MIN_TEXT_WIDTH)
     if block.table is not None:
-        lines = render_table(block.table, text_width)
+        lines = render_table(block.table, text_width, badged)
     else:
         wrapper = wrap_preformatted if block.kind is BlockKind.PREFORMATTED else wrap_line
-        lines = _wrap(render_spans(block.spans, base), text_width, wrapper)
+        lines = _wrap(render_spans(block.spans, base, badged), text_width, wrapper)
 
     if block.kind is BlockKind.HEADING:
         # 背景色の帯を、行の端まで伸ばす
@@ -385,15 +409,18 @@ def render_block(block: Block, width: int) -> list[Content]:
     ]
 
 
-def render_table(table: Table, width: int) -> list[Content]:
+def render_table(table: Table, width: int, badged: set[int] | None = None) -> list[Content]:
     """列をそろえた表。幅に収まらなければ、1行ずつ「列名: 値」にする。
 
     ただし、見出しのない表は、見た目のために使われていることが多い。
     幅に収まらないときは、仮の列名を付けずに普通の文章にする。
     列の位置が分からない表も、別の列の見出しを付けないよう文章にする。
+    badgedはrender_spansと同じ。
     """
+    if badged is None:
+        badged = set()
     if not table.has_columns:
-        return _render_prose(table, width)
+        return _render_prose(table, width, badged)
 
     # セルのtextは、表示する文字(リンクの番号を含む)と同じ
     widths = [0] * table.column_count
@@ -408,7 +435,9 @@ def render_table(table: Table, width: int) -> list[Content]:
                 shortage = cell_len(cell.text) - _span_width(widths, cell.column, cell.colspan)
                 widths[last] += max(shortage, 0)
     if _span_width(widths, 0, len(widths)) > width:
-        return _render_records(table, width) if table.has_heading else _render_prose(table, width)
+        if table.has_heading:
+            return _render_records(table, width, badged)
+        return _render_prose(table, width, badged)
 
     lines = []
     for index, row in enumerate(table.rows):
@@ -418,7 +447,7 @@ def render_table(table: Table, width: int) -> list[Content]:
         for cell in row:
             parts += [Content(" " * size) for size in widths[column : cell.column]]
             size = _span_width(widths, cell.column, cell.colspan)
-            content = Content("") if cell.repeated else render_spans(cell.spans, base)
+            content = Content("") if cell.repeated else render_spans(cell.spans, base, badged)
             parts.append(content + " " * (size - cell_len(content.plain)))
             column = cell.column + cell.colspan
         parts += [Content(" " * size) for size in widths[column:]]
@@ -432,18 +461,20 @@ def _span_width(widths: list[int], column: int, count: int) -> int:
     return sum(widths[column : column + count]) + len(_COLUMN_SEPARATOR) * (count - 1)
 
 
-def _render_prose(table: Table, width: int) -> list[Content]:
+def _render_prose(table: Table, width: int, badged: set[int]) -> list[Content]:
     """表の1行を1つの段落にし、セルの中身を順につなげる。"""
     lines: list[Content] = []
     for row in table.rows:
         if lines:
             lines.append(Content(""))
-        cells = [render_spans(cell.spans) for cell in row if cell.spans and not cell.repeated]
+        cells = [
+            render_spans(cell.spans, badged=badged) for cell in row if cell.spans and not cell.repeated
+        ]
         lines += _wrap(Content(" ").join(cells), width)
     return lines
 
 
-def _render_records(table: Table, width: int) -> list[Content]:
+def _render_records(table: Table, width: int, badged: set[int]) -> list[Content]:
     """表の1行を、「列名: 値」の並びにする。表の行の間は空ける。"""
     names: dict[int, list[Content]] = {}
     body = list(table.rows[table.header_rows :])
@@ -455,8 +486,10 @@ def _render_records(table: Table, width: int) -> list[Content]:
             continue
         for cell in row:
             if cell.spans and not cell.repeated:
+                # 複数の列にまたがる列名は、1度だけ描画して使い回す(2列目以降もバッジを保つ)
+                name = render_spans(cell.spans, Style(bold=True), badged)
                 for column in range(cell.column, cell.column + cell.colspan):
-                    names.setdefault(column, []).append(render_spans(cell.spans, Style(bold=True)))
+                    names.setdefault(column, []).append(name)
 
     lines: list[Content] = []
     for row in body:
@@ -466,9 +499,9 @@ def _render_records(table: Table, width: int) -> list[Content]:
         row_name = None
         if not names and len(cells) == 2 and cells[0].is_header and not cells[1].is_header:
             # 列名がなく左端が<th>の表では、その<th>が値の名前になっている
-            row_name = render_spans(cells.pop(0).spans, Style(bold=True))
+            row_name = render_spans(cells.pop(0).spans, Style(bold=True), badged)
         for cell in cells:
-            value = render_spans(cell.spans)
+            value = render_spans(cell.spans, badged=badged)
             if row_name is not None:
                 value = Content.assemble(row_name, ": ", value)
             elif not table.is_title_row(row):
@@ -512,6 +545,7 @@ def layout_page(
     starts: list[int] = []
     places: list[ImagePlace] = []
     previous: Block | None = None
+    badged: set[int] = set()  # バッジを付けたリンクの番号。ページ全体で共有する
     for block in page.blocks:
         # 続いた箇条書きの間だけは空行を入れない
         if previous and not (previous.kind is block.kind is BlockKind.LIST_ITEM):
@@ -520,7 +554,7 @@ def layout_page(
             )
             lines.append(Content(_nest_prefix(shared, width).rstrip()))
         starts.append(len(lines))
-        lines += render_block(block, width)
+        lines += render_block(block, width, badged)
         prefix = _nest_prefix(block.nest, width)
         x = cell_len(prefix)
         for url in block.images:
@@ -687,6 +721,47 @@ class Body(VerticalScroll, inherit_bindings=False):
     """本文の領域。矢印キーなどはアプリの割り当てに任せ、親クラスの割り当ては引き継がない。"""
 
 
+class NavButton(Static):
+    """下部バーやコマンド候補のボタン。クリックすると、押されたことをMessageで知らせる。"""
+
+    class Pressed(Message):
+        def __init__(self, button: NavButton) -> None:
+            super().__init__()
+            self.button = button
+
+    def __init__(self, label: str, id: str) -> None:
+        super().__init__(label, id=id, markup=False)
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.post_message(self.Pressed(self))
+
+
+# 下部バーのボタン: (id, 表示, 押したときの動作)
+_NAV_BUTTONS = (
+    ("nav-reload", "[●] 再読込", "reload"),
+    ("nav-back", "[←] 戻る", "back"),
+    ("nav-forward", "[→] 進む", "forward"),
+    ("nav-address", "[i] URL/検索語句入力", "focus_address"),
+    ("nav-command", "[:] コマンド", "command_mode"),
+    ("nav-quit", "[q] 終了", "quit"),
+)
+# ボタンを1行に並べるのに要る幅。ボタンの間は1桁ずつ空ける
+_NAV_BAR_WIDTH = sum(cell_len(label) for _, label, _ in _NAV_BUTTONS) + len(_NAV_BUTTONS) - 1
+
+
+class NavBar(Horizontal):
+    """下部バー。1行に収まらない幅では、3つずつ2行に並べる。"""
+
+    def on_resize(self, event: Resize) -> None:
+        self.set_class(event.size.width < _NAV_BAR_WIDTH, "narrow")
+
+
+# コマンドモードで見せる候補。openだけは、続けてURLを打てるよう入力欄に残す
+_COMMAND_CHIPS = ("back", "forward", "reload", "toggle", "open", "q")
+_HEADER_EMPTY = "Mini Browser | URLを入力してください"
+
+
 class MiniBrowser(App[None]):
     TITLE = "Mini Browser"
     ENABLE_COMMAND_PALETTE = False  # Ctrl+Pを「戻る」に使う
@@ -695,10 +770,21 @@ class MiniBrowser(App[None]):
     #body { height: 1fr; padding: 0 1; scrollbar-gutter: stable; }
     #page { height: auto; }
     .image { position: absolute; }
-    #bar { height: 1; background: $panel; }
-    #mode { width: auto; text-style: bold; }
-    #status { width: 1fr; height: 1; padding: 0 1; }
+    #header { height: 1; padding: 0 1; background: #ffffff; color: #000000; text-wrap: nowrap; text-overflow: ellipsis; }
+    #address-line { height: 1; display: none; }
+    #address-line.active { display: block; }
+    #address { width: 1fr; height: 1; border: none; padding: 0 1; }
+    #bar { height: 1; background: #ffffff; color: #000000; }
+    #bar.narrow { layout: grid; grid-size: 3; height: 2; }
+    NavButton { width: auto; height: 1; margin: 0 1 0 0; background: #ffffff; color: #000000; }
+    #bar.narrow NavButton { margin: 0; }
+    NavButton:hover { text-style: bold underline; }
+    #status-line { height: 1; background: #ffffff; color: #000000; }
+    #mode { width: auto; height: 1; text-style: bold; }
+    #status { width: 1fr; height: 1; padding: 0 1; background: #ffffff; color: #000000; text-wrap: nowrap; text-overflow: ellipsis; }
     #status.error { background: $error; color: $text; }
+    #command-help { height: 1; background: #ffffff; color: #000000; display: none; }
+    #command-help.active { display: block; }
     #command-line { height: 1; display: none; }
     #command-line.active { display: block; }
     #command-prompt { width: 1; }
@@ -769,17 +855,26 @@ class MiniBrowser(App[None]):
         self._image_redraw_pending = False
 
     def compose(self) -> ComposeResult:
-        yield Input(placeholder="URL、検索語句、またはリンクの番号", id="address")
+        yield Static(_HEADER_EMPTY, id="header", markup=False)
+        # ページを開くまでは、入力欄を出しておく
+        with Horizontal(id="address-line", classes="active"):
+            yield Input(placeholder="URL、検索語句、またはリンクの番号", id="address")
         # 最初のページを開くまで、本文はフォーカスを受け取らない
         with Body(id="body", can_focus=False):
             yield PageView(self._image_support)
-        with Horizontal(id="bar"):
-            yield Static("", id="mode", markup=False)
-            yield Static("URLを入力してEnterを押してください", id="status", markup=False)
+        with Horizontal(id="command-help"):
+            for name in _COMMAND_CHIPS:
+                yield NavButton(f"[{name}]", id=f"chip-{name}")
         with Horizontal(id="command-line"):
             yield Static(":", id="command-prompt", markup=False)
             yield Input(id="command")
-        yield Footer()
+        with NavBar(id="bar"):
+            for button_id, label, _ in _NAV_BUTTONS:
+                yield NavButton(label, id=button_id)
+        # 下部バーに収まるよう、表示範囲は最下行の状態の表示と並べる
+        with Horizontal(id="status-line"):
+            yield Static("", id="mode", markup=False)
+            yield Static("URLを入力してEnterを押してください", id="status", markup=False)
 
     def on_mount(self) -> None:
         address = self.query_one("#address", Input)
@@ -888,6 +983,7 @@ class MiniBrowser(App[None]):
     def action_focus_address(self) -> None:
         self._leave_command_mode()
         self._address_focused_while_loading = True
+        self.query_one("#address-line").add_class("active")
         address = self.query_one("#address", Input)
         # address.focus()と違ってすぐに移るので、続けて届いたキーも入力欄に送られる
         self.screen.set_focus(address)
@@ -895,7 +991,14 @@ class MiniBrowser(App[None]):
 
     def action_focus_body(self) -> None:
         self._leave_command_mode()
-        self.screen.set_focus(self.query_one(Body))
+        body = self.query_one(Body)
+        if not body.can_focus:
+            # ページを開く前は本文に移れないので、入力欄を出したまま、そこへ戻す
+            self.query_one("#address-line").add_class("active")
+            self.screen.set_focus(self.query_one("#address", Input))
+            return
+        self.query_one("#address-line").remove_class("active")
+        self.screen.set_focus(body)
 
     def action_scroll_body(self, direction: str) -> None:
         body = self.query_one("#body", VerticalScroll)
@@ -903,19 +1006,49 @@ class MiniBrowser(App[None]):
 
     # コマンドモード
 
+    def on_nav_button_pressed(self, message: NavButton.Pressed) -> None:
+        button_id = message.button.id
+        if button_id.startswith("chip-"):
+            self._press_command_chip(button_id.removeprefix("chip-"))
+            return
+        action = next(action for id, _, action in _NAV_BUTTONS if id == button_id)
+        if action == "command_mode":
+            self._enter_command_mode()
+        elif action == "quit":
+            self.exit()  # action_quitはasyncなので、直接は呼べない
+        else:
+            getattr(self, f"action_{action}")()
+
+    def _press_command_chip(self, name: str) -> None:
+        if name == "open":
+            # 続けてURLを打てるよう、入力欄に残す
+            command = self.query_one("#command", Input)
+            command.value = "open "
+            command.cursor_position = len(command.value)
+            self.screen.set_focus(command)
+        else:
+            self.action_focus_body()  # 入力欄を隠してから実行する
+            self._execute_command(name)
+
     def _enter_command_mode(self) -> None:
         self.query_one("#command-line").add_class("active")
+        self.query_one("#command-help").add_class("active")
         # action_focus_addressと同じく、続けて届いたキーもコマンド入力欄に送られる
         self.screen.set_focus(self.query_one("#command", Input))
 
     def _leave_command_mode(self) -> None:
         self.query_one("#command-line").remove_class("active")
+        self.query_one("#command-help").remove_class("active")
         self.query_one("#command", Input).value = ""
 
     def on_descendant_blur(self, event: DescendantBlur) -> None:
         # Esc以外(Tab、クリックなど)で抜けたときも、入力欄を隠す
         if event.widget.id == "command":
             self._leave_command_mode()
+        elif event.widget.id == "address" and self.query_one(Body).can_focus:
+            # クリックなどで本文へ移ったときに、入力行が残り続けないようにする。
+            # ページを開く前は、戻る先がなくならないよう出したままにする
+            self.query_one("#address-line").remove_class("active")
 
     def _execute_command(self, text: str) -> None:
         """「:」のあとに入力されたコマンドを実行する。"""
@@ -1090,7 +1223,7 @@ class MiniBrowser(App[None]):
         self.query_one("#body", VerticalScroll).scroll_home(animate=False)
 
     def _show_mode(self) -> None:
-        """画面下に、表示している範囲と、画像がOFFであることを表示する。"""
+        """最下行の左端に、表示している範囲と、画像がOFFであることを表示する。"""
         mode = " [ページ全体]" if self.view is self.page else " [本文のみ]"
         if not self._images_enabled:
             mode += " [画像OFF]"
@@ -1117,6 +1250,16 @@ class MiniBrowser(App[None]):
 
     def _show_summary(self) -> None:
         self._show_status(f"{self.view.title or '(無題)'} — リンク{len(self.view.links)}件")
+        self._show_header()
+
+    def _show_header(self) -> None:
+        """画面上部に、タイトルとURLを表示する。"""
+        if self.page is None or self.view is None:
+            text = _HEADER_EMPTY
+        else:
+            text = f"{self.view.title or '(無題)'} | {self.page.url}"
+        # タイトルには、サーバーから届いた文字が含まれる
+        self.query_one("#header", Static).update(remove_control_chars(text).replace("\n", " "))
 
     def _show_status(self, message: str, *, error: bool = False) -> None:
         status = self.query_one("#status", Static)
