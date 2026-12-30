@@ -12,7 +12,9 @@ import pytest
 import truststore
 from PIL import Image as PILImage
 from rich.cells import cell_len
+from textual.color import Color
 from textual.events import Key, Paste
+from textual.style import Style
 from textual.widgets import Input, Static
 
 from tui_browser.browser_core import Navigation, parse_html
@@ -28,6 +30,7 @@ from tui_browser.app import (
     fetch_page,
     layout_page,
     render_page,
+    render_spans,
     wrap_line,
 )
 
@@ -252,6 +255,48 @@ async def test_heading_backgrounds(monkeypatch):
             assert texts == {"#000000" if level == "#" else "#ffffff"}
             # 文字の後ろの余白にも、同じ背景色が付く
             assert sum(s.cell_length for s in strip if s.style.bgcolor.triplet.hex == color) > 30
+
+
+def link_styles(html):
+    """描画した装飾ごとの(文字, 文字色, 下線)を返す。"""
+    page = parse_html(html, "https://a.example/")
+    content = render_spans(page.blocks[0].spans)
+    return [
+        (content.plain[s.start : s.end], s.style.foreground, s.style.underline)
+        for s in content.spans
+    ]
+
+
+def test_valid_link_is_blue_and_underlined():
+    [(text, color, underline)] = link_styles("<p><a href=/x>リンク</a></p>")
+    assert text == "[1]リンク"
+    assert color.rgb == (0, 0, 255)
+    assert color.ansi == 12  # 端末パレットの明るい青
+    assert underline is True
+    assert rendered("<a href=/x>リンク</a>", 20) == ["[1]リンク"]
+
+
+def test_link_keeps_bold_style():
+    page = parse_html("<p><a href=/x>リンク</a></p>", "https://a.example/")
+    content = render_spans(page.blocks[0].spans, Style(bold=True))
+    [span] = [s for s in content.spans if s.style.underline]
+    assert span.style.bold is True
+    assert span.style.foreground.ansi == 12
+    assert span.style.meta["@click"] == "app.open_link(1)"
+
+
+def test_invalid_links_are_plain():
+    html = '<p><a href="mailto:a@example.com">m</a> <a href="javascript:void(0)">j</a> <a>n</a></p>'
+    assert link_styles(html) == []  # 色も下線も付かない
+    assert rendered(html, 20) == ["m j n"]  # 番号も付かない
+
+
+def test_link_in_heading_keeps_heading_color():
+    page = parse_html("<h1><a href=/x>見出し</a></h1>", "https://a.example/")
+    heading = Style(foreground=Color.parse("#000000"), background=Color.parse("#ff9800"))
+    content = render_spans(page.blocks[0].spans, heading)
+    [span] = [s for s in content.spans if s.style.underline]
+    assert span.style.foreground == heading.foreground
 
 
 def test_render_lists():
