@@ -23,6 +23,8 @@ from urllib.parse import (
     urlunsplit,
 )
 
+from tui_browser.i18n import t
+
 # --- 文字の無害化 -----------------------------------------------------------
 
 # 表示順を入れ替えて、URLや文章を偽装できる双方向制御文字
@@ -78,14 +80,14 @@ def normalize_url(url: str) -> str:
         host = parts.hostname
         port = parts.port
     except ValueError as error:
-        raise InvalidURLError("URLの形式が正しくありません") from error
+        raise InvalidURLError(t("url.invalid")) from error
 
     if parts.scheme not in _ALLOWED_SCHEMES:
-        raise InvalidURLError("開けるURLはhttpとhttpsだけです")
+        raise InvalidURLError(t("url.scheme_only"))
     if not host:
-        raise InvalidURLError("URLにホスト名がありません")
+        raise InvalidURLError(t("url.no_host"))
     if parts.username is not None or parts.password is not None:
-        raise InvalidURLError("ユーザー名やパスワードを含むURLは開けません")
+        raise InvalidURLError(t("url.userinfo"))
 
     if ":" in host:
         valid = _IPV6_HOST.fullmatch(host)
@@ -94,10 +96,10 @@ def normalize_url(url: str) -> str:
         try:
             netloc = host.encode("idna").decode("ascii")
         except UnicodeError as error:
-            raise InvalidURLError("ホスト名が正しくありません") from error
+            raise InvalidURLError(t("url.bad_host")) from error
         valid = _DNS_HOST.fullmatch(netloc)
     if not valid:
-        raise InvalidURLError("ホスト名が正しくありません")
+        raise InvalidURLError(t("url.bad_host"))
     if port is not None:
         netloc += f":{port}"
 
@@ -120,7 +122,7 @@ def url_from_input(text: str) -> str:
     """入力欄の文字列をURLにする。スキームがなければhttpsを補い、URLらしくなければ検索にする。"""
     text = text.strip()
     if not text:
-        raise InvalidURLError("URL、検索語句、またはリンクの番号を入力してください")
+        raise InvalidURLError(t("url.empty_input"))
     if text.startswith("//"):
         text = "https:" + text
     elif _HOST_AND_PORT.match(text):
@@ -171,7 +173,7 @@ def resolve_link(base_url: str, href: str) -> str:
     try:
         joined = urljoin(base_url, href.strip())
     except ValueError as error:
-        raise InvalidURLError("URLの形式が正しくありません") from error
+        raise InvalidURLError(t("url.invalid")) from error
     return normalize_url(joined)
 
 
@@ -447,11 +449,11 @@ def format_field_text(
     if kind == "hidden":
         return ""
     if kind in _SUBMIT_TYPES:
-        text = f"{tag}[{_one_line(field.label or field.value) or '送信'}]"
+        text = f"{tag}[{_one_line(field.label or field.value) or t('form.submit_label')}]"
     elif kind in _NEVER_SENT_TYPES and kind != "file":
         text = f"{tag}[{_one_line(field.label or field.value) or kind}]"
     elif kind == "file":
-        text = f"{tag}{name}: (ファイルは未対応)"
+        text = f"{tag}{name}: {t('form.file_unsupported')}"
     elif kind in ("checkbox", "radio"):
         on = field.checked if checked is None else checked
         if kind == "checkbox":
@@ -561,21 +563,21 @@ def build_form_request(
         if button.type in _SUBMIT_TYPES:
             if button.submit_action == "":
                 # formactionの指定が正しくない。既定の送信先には送らない
-                raise InvalidURLError("フォームの送信先(formaction)が正しくありません")
+                raise InvalidURLError(t("form.bad_formaction"))
             if button.submit_action is not None:
                 action = button.submit_action
             method = button.submit_method or method
     if not action:
-        raise InvalidURLError("フォームの送信先(action)が正しくありません")
+        raise InvalidURLError(t("form.bad_action"))
     action = urldefrag(resolve_link(page_url, action)).url
     has_password = any(
         field.type == "password" and field.name and not field.disabled for field in form.fields
     )
     if has_password and method != "post":
         # パスワードが送信先のURLに入り、履歴やサーバーの記録に残ってしまう
-        raise InvalidURLError("パスワードを含むフォームはGETでは送信できません")
+        raise InvalidURLError(t("form.password_get"))
     if has_password and urlsplit(page_url).scheme == "https" and urlsplit(action).scheme == "http":
-        raise InvalidURLError("パスワードを含むフォームは、暗号化されない送信先(http)には送信できません")
+        raise InvalidURLError(t("form.password_http"))
     data = [(_crlf(name), _crlf(value)) for name, value in form_data(form, overrides, submitter)]
     query = urlencode(data, quote_via=quote_plus, errors="replace")
     if method == "post":
@@ -1459,7 +1461,7 @@ class _PageBuilder:
         # リンクそのものが見えなくなるため表示する
         if description or alt is None or self._link_target is not None:
             self._image = self._image_url(attrs)
-            self._add_text(f"[画像: {description}]" if description else "[画像]")
+            self._add_text(t("image.alt", description=description) if description else t("image.plain"))
             self._image = None
 
     def _image_url(self, attrs: dict[str, str]) -> str | None:
