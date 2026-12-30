@@ -663,6 +663,121 @@ async def test_type_long_number_from_body(app):
         assert "Ctrl+L" in status(app)
 
 
+def command_line_visible(app):
+    return app.query_one("#command-line").display
+
+
+async def run_command(pilot, text):
+    await pilot.press(":")
+    assert pilot.app.focused.id == "command"
+    pilot.app.query_one("#command", Input).value = text
+    await pilot.press("enter")
+
+
+async def test_colon_opens_command_line(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        assert not command_line_visible(app)
+        await pilot.press(":")
+        assert app.focused.id == "command"
+        assert command_line_visible(app)
+        await pilot.press(*"ab")  # 続けて打った文字は、コマンド入力欄に入る
+        assert app.query_one("#command", Input).value == "ab"
+        assert "Ctrl+L" not in status(app)
+
+
+async def test_command_reload(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        old = app.page
+        await run_command(pilot, "reload")
+        await wait_until(pilot, lambda: app.page is not old)
+        assert web.requests == [A, A]
+        assert not command_line_visible(app)
+        assert app.focused.id == "body"
+
+
+async def test_command_escape_cancels(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press(":", *"rel", "escape")
+        assert not command_line_visible(app)
+        assert app.focused.id == "body"
+        assert app.query_one("#command", Input).value == ""
+        await pilot.press(":")
+        assert app.query_one("#command", Input).value == ""
+
+
+async def test_command_number_opens_link(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await run_command(pilot, "1")
+        await wait_until(pilot, lambda: app.page.url == B)
+        assert not command_line_visible(app)
+
+
+async def test_command_open_url(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await run_command(pilot, "open " + B)
+        await wait_until(pilot, lambda: app.page.url == B)
+        await run_command(pilot, ":o " + C)  # 値に:があっても取り除く
+        await wait_until(pilot, lambda: app.page.url == C)
+        await run_command(pilot, "open")
+        assert "URLを指定" in status(app)
+        assert web.requests == [A, B, C]
+
+
+async def test_command_back_forward_toggle(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, LONG)
+        await visit(pilot, B)
+        await run_command(pilot, "back")
+        await wait_until(pilot, lambda: app.page.url == LONG)
+        await run_command(pilot, "forward")
+        await wait_until(pilot, lambda: app.page.url == B)
+        await visit(pilot, LONG)
+        await run_command(pilot, "toggle")
+        assert "ページ全体" in mode(app)
+
+
+async def test_unknown_command_shows_error(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await run_command(pilot, "nothing")
+        assert "不明なコマンドです: nothing" in status(app)
+        assert app.query_one("#status").has_class("error")
+        assert not command_line_visible(app)
+        await run_command(pilot, "reload now")  # 引数を取らないコマンド
+        assert "引数" in status(app)
+        await run_command(pilot, "")
+        assert app.focused.id == "body"
+        await pilot.press("j")  # アプリは続いている
+        assert app.is_running
+
+
+async def test_colon_is_typed_in_address(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press("ctrl+l", ":")
+        assert app.focused.id == "address"
+        assert app.query_one("#address", Input).value == ":"
+        assert not command_line_visible(app)
+
+
+async def test_quit_command_exits(app, monkeypatch):
+    # 実際に実行すると終了してしまうため、終了の呼び出しだけを確かめる
+    exits = []
+    monkeypatch.setattr(app, "exit", lambda *args, **kwargs: exits.append(1))
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        for text in ("q", "quit", ":q"):
+            await run_command(pilot, text)
+        await run_command(pilot, "q now")
+        assert exits == [1, 1, 1]
+        assert "引数" in status(app)
+
+
 def send_at_once(app, *events):
     """端末からまとめて届いたように、処理を待たずに送る。"""
     for event in events:
@@ -1020,6 +1135,64 @@ async def test_same_image_is_shown_every_time(image_app, images):
         await wait_until(pilot, lambda: len(image_app.query(".image")) == 4)
         assert sorted(y for _, y, _, _ in image_regions(image_app)) == [1, 6, 11, 16]
         assert sorted(images.requests) == ["1.png", "2.png"]  # 取得は1度だけ
+
+
+async def test_ctrl_l_leaves_command_mode(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press(":", *"rel", "ctrl+l")
+        assert not command_line_visible(app)
+        assert app.query_one("#command", Input).value == ""
+        assert app.focused.id == "address"
+
+
+async def test_tab_leaves_command_mode(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press(":", *"rel", "tab")
+        await pilot.pause()
+        assert app.focused.id != "command"
+        assert not command_line_visible(app)
+        assert app.query_one("#command", Input).value == ""
+
+
+async def test_command_typed_while_loading_is_kept(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        web.gates[B] = threading.Event()
+        await pilot.press("ctrl+l")
+        await enter(pilot, B)
+        await wait_until(pilot, lambda: B in web.requests)
+        await pilot.press("escape", ":", *"bac")
+        web.gates[B].set()
+        await wait_until(pilot, lambda: app.page.url == B)
+        assert command_line_visible(app)
+        assert app.focused.id == "command"
+        assert app.query_one("#command", Input).value == "bac"
+
+
+async def test_command_open_with_fullwidth_space(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await run_command(pilot, "open　" + B)
+        await wait_until(pilot, lambda: app.page.url == B)
+
+
+async def test_fullwidth_colon_opens_command_line(app):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        # pilot.pressは全角文字を受け付けないことがあるため、Keyイベントを直接送る
+        send_at_once(app, Key("：", "："))
+        await wait_until(pilot, lambda: app.focused.id == "command")
+        assert command_line_visible(app)
+
+
+async def test_command_typed_key_by_key(app, web):
+    async with app.run_test() as pilot:
+        await visit(pilot, A)
+        await pilot.press(":", *"open ", *B, "enter")
+        await wait_until(pilot, lambda: app.page.url == B)
+        assert not command_line_visible(app)
 
 
 def mode(app):
