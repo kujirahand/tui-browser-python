@@ -8,6 +8,7 @@ import os
 import re
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -18,8 +19,10 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from email.message import Message as Headers
 from http.client import HTTPException
+from http.cookiejar import DefaultCookiePolicy, MozillaCookieJar
 from itertools import takewhile
-from urllib.parse import urldefrag
+from pathlib import Path
+from urllib.parse import urldefrag, urlparse
 
 import truststore
 from PIL import Image as PILImage
@@ -80,6 +83,203 @@ _STORED_IMAGE_SIDE = 1200  # メモリを節約するため、この大きさま
 
 class FetchError(Exception):
     """ページの取得の失敗。メッセージはそのまま画面に表示できる。"""
+
+
+_COOKIE_FILE_ENV = "KTB_COOKIE_FILE"
+# extract_cookies・add_cookie_header・saveを直列にするための、共有のロック
+_cookie_lock = threading.RLock()
+_shared_cookie_jar: MozillaCookieJar | None = None
+
+
+def _cookie_path() -> Path:
+    """クッキーの保存先。環境変数KTB_COOKIE_FILEがあればそれを使う。"""
+    if path := os.environ.get(_COOKIE_FILE_ENV):
+        return Path(path)
+    return Path.home() / ".local" / "share" / "ktb" / "cookies.txt"
+
+
+# よくある複合サフィックス(完全な一覧ではない)。これらを指定したDomainクッキーは受け付けない
+_PUBLIC_SUFFIXES = frozenset(
+    """
+    co.uk org.uk me.uk ltd.uk plc.uk net.uk sch.uk ac.uk gov.uk
+    com.au net.au org.au edu.au gov.au asn.au id.au
+    co.jp ne.jp or.jp go.jp ac.jp ad.jp ed.jp gr.jp lg.jp
+    com.tw org.tw gov.tw edu.tw net.tw
+    com.cn net.cn org.cn gov.cn com.hk com.kr co.kr or.kr go.kr ne.kr
+    com.br com.mx gob.mx com.ar co.in net.in org.in firm.in gen.in ind.in
+    com.sg com.my co.nz org.nz com.pl com.tr co.za com.vn com.ph
+    co.id com.co com.pe com.ve com.cl com.ec com.py com.uy com.gt com.do
+    """.split()
+)
+
+
+def _request_hostname(request) -> str:
+    return (urlparse(request.get_full_url()).hostname or "").lower()
+
+
+class _CookiePolicy(DefaultCookiePolicy):
+    """標準のポリシーに、公開サフィックスの拒否と単一ラベルホストの扱いの修正を足す。"""
+
+    def __init__(self) -> None:
+        # Domain属性なしのクッキーはそのホストだけに送る(サブドメインには送らない)
+        super().__init__(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+
+    @staticmethod
+    def _is_public_suffix(cookie) -> bool:
+        if not cookie.domain_specified:
+            return False
+        d = cookie.domain.lstrip(".").lower()
+        return "." not in d or d in _PUBLIC_SUFFIXES
+
+    def set_ok_domain(self, cookie, request):
+        if self._is_public_suffix(cookie):
+            return False
+        if not cookie.domain_specified:
+            # 標準ライブラリは http://foo/ を foo.local と読み替える。元のホスト名に戻す
+            raw = _request_hostname(request)
+            if raw and "." not in raw and cookie.domain == raw + ".local":
+                cookie.domain = raw
+        return super().set_ok_domain(cookie, request)
+
+    def return_ok_domain(self, cookie, request):
+        if self._is_public_suffix(cookie):
+            return False
+        if not cookie.domain_specified:
+            # ホスト限定クッキーは、実ホスト名の完全一致だけで送る(foo.localをfooと読み替えさせない)
+            return _request_hostname(request) == cookie.domain
+        return super().return_ok_domain(cookie, request)
+
+
+def _cookie_fingerprint(c) -> tuple:
+    return (
+        c.value,
+        c.expires,
+        c.secure,
+        c.domain,
+        c.domain_specified,
+        c.path,
+        c.discard,
+    )
+
+
+def _cookie_state(jar) -> dict[tuple[str, str, str], tuple]:
+    return {(c.domain, c.path, c.name): _cookie_fingerprint(c) for c in jar}
+
+
+class _CookieJar(MozillaCookieJar):
+    """最後に保存ファイルと同期した時点のクッキーの状態を覚えておくJar。"""
+
+    def __init__(self, filename=None, policy=None) -> None:
+        super().__init__(filename, policy=policy)
+        self.synced: dict[tuple[str, str, str], tuple] = {}
+
+    def load(self, *args, **kwargs) -> None:
+        super().load(*args, **kwargs)
+        self.synced = _cookie_state(self)
+
+
+def _new_cookie_jar(filename: str | None) -> MozillaCookieJar:
+    return _CookieJar(filename, policy=_CookiePolicy())
+
+
+def _cookie_jar() -> MozillaCookieJar:
+    """全ての通信で共有するCookieJar。初回に保存ファイルを読み込む(壊れていれば空から始める)。"""
+    global _shared_cookie_jar
+    with _cookie_lock:
+        if _shared_cookie_jar is None:
+            try:
+                jar = _new_cookie_jar(str(_cookie_path()))
+            except Exception:  # 保存先を決められないときは、メモリ上だけで続ける
+                jar = _new_cookie_jar(None)
+            try:
+                # セッションクッキーも再起動後に残す。期限切れのものは読み込まない
+                jar.load(ignore_discard=True)
+            except (OSError, ValueError):  # 無い・壊れている・読めない
+                jar.clear()
+            _shared_cookie_jar = jar
+        return _shared_cookie_jar
+
+
+def _save_cookies(jar: MozillaCookieJar) -> None:
+    """クッキーを保存する。失敗してもブラウジングは止めず、メモリ上だけで続ける。
+
+    別プロセスが先に保存したクッキーを消さないよう、保存ファイルの最新内容に、
+    自分が変えた(追加・値の変更・削除した)キーだけを反映して書く。
+    """
+    if not jar.filename:
+        return
+    tmp_name = None
+    lock_file = None
+    try:
+        with _cookie_lock:
+            path = Path(jar.filename)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                import fcntl
+
+                lock_file = open(path.parent / (path.name + ".lock"), "a")
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+            except (OSError, ImportError):  # ロックできない環境では、そのまま続ける
+                pass
+            merged = _new_cookie_jar(str(path))
+            try:
+                merged.load(ignore_discard=True)
+            except (OSError, ValueError):  # 無い・壊れている・読めない
+                merged.clear()
+            current = _cookie_state(jar)
+            synced = getattr(jar, "synced", {})
+            file_state = _cookie_state(merged)
+            for cookie in jar:
+                key = (cookie.domain, cookie.path, cookie.name)
+                if key in synced and synced[key] == current[key]:
+                    continue  # 自分は変えていない
+                # 別プロセスが先に変えていたら、そのキーには適用しない
+                if file_state.get(key) == synced.get(key):
+                    merged.set_cookie(cookie)
+            for key in synced.keys() - current.keys():
+                # 別プロセスが変えた(期限を延長した等)クッキーは消さない
+                if file_state.get(key) == synced[key]:
+                    try:
+                        merged.clear(*key)
+                    except KeyError:  # 既に別プロセスが消している
+                        pass
+            # 認証情報を含むので、同じフォルダの一時ファイル(権限0600)に書いて置き換える
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+            os.close(fd)
+            merged.save(filename=tmp_name, ignore_discard=True)
+            os.replace(tmp_name, path)
+            tmp_name = None
+            if hasattr(jar, "synced"):
+                jar.synced = current
+    except (OSError, ValueError):
+        pass
+    finally:
+        if lock_file:
+            lock_file.close()  # ロックも解放される
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+class _SavingCookieProcessor(urllib.request.HTTPCookieProcessor):
+    """応答を受けるたび(リダイレクトの途中も含む)に、クッキーを保存する。"""
+
+    def http_request(self, request):
+        with _cookie_lock:
+            return super().http_request(request)
+
+    def http_response(self, request, response):
+        with _cookie_lock:
+            response = super().http_response(request, response)
+            headers = response.info()
+            if headers.get_all("Set-Cookie") or headers.get_all("Set-Cookie2"):
+                _save_cookies(self.cookiejar)
+        return response
+
+    https_request = http_request
+    https_response = http_response
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -205,7 +405,9 @@ def _download(
         # 環境によって(uvで入れたmacOSのPythonなど)ルート証明書が足りない
         context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         opener = urllib.request.build_opener(
-            _SafeRedirectHandler, urllib.request.HTTPSHandler(context=context)
+            _SafeRedirectHandler,
+            urllib.request.HTTPSHandler(context=context),
+            _SavingCookieProcessor(_cookie_jar()),
         )
         deadline = time.monotonic() + timeout
         with opener.open(request, timeout=timeout) as response:
