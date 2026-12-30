@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tui_browser.i18n import t
+
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 _PACKAGE = "tui-browser-python"  # pyproject.tomlのname
 
@@ -22,31 +24,22 @@ def install_command() -> str:
     専用の環境に写しを入れるので、元のフォルダを移動しても動く。
     """
     if not (PROJECT_DIR / "pyproject.toml").is_file():
-        raise InstallError(
-            "インストール済みのktbからは実行できません。"
-            "更新するときは、ソースコードのフォルダで uv run ktb.py --install を実行してください"
-        )
+        raise InstallError(t("install.not_source"))
     uv = os.environ.get("UV") or shutil.which("uv")  # uv runは、環境変数UVに自分の場所を入れる
     if uv is None:
-        raise InstallError("uvが見つかりません。https://docs.astral.sh/uv/ からインストールしてください")
+        raise InstallError(t("install.no_uv"))
 
     bin_dir = Path(_run([uv, "tool", "dir", "--bin"], capture=True).strip())
     if other := _find_other_command(bin_dir):
-        raise InstallError(
-            f"別のktbコマンドがすでにあるため、中止しました: {other}\n"
-            "インストールするには、そのコマンドを取り除くか、PATHから外してください"
-        )
+        raise InstallError(t("install.other_command", other=other))
 
     # --reinstall-packageがないと、versionが同じ間は古い内容のままになる。
     # インストール先にある別のktbコマンドを上書きしないよう、--forceは付けない
     _run([uv, "tool", "install", "--reinstall-package", _PACKAGE, str(PROJECT_DIR)])
 
-    message = f"ktbコマンドを {bin_dir} にインストールしました"
+    message = t("install.done", bin_dir=bin_dir)
     if not _is_on_path(bin_dir):
-        message += (
-            "\nこの場所にはPATHが通っていません。"
-            "uv tool update-shell を実行して、ターミナルを開き直してください"
-        )
+        message += t("install.not_on_path")
     return message
 
 
@@ -57,7 +50,7 @@ def _run(command: list[str], *, capture: bool = False) -> str:
             command, check=True, encoding="utf-8", stdout=subprocess.PIPE if capture else None
         )
     except (OSError, subprocess.CalledProcessError) as error:
-        raise InstallError(f"インストールできませんでした: {error}") from error
+        raise InstallError(t("install.failed", error=error)) from error
     return result.stdout or ""
 
 

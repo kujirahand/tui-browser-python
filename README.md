@@ -162,6 +162,22 @@ It follows the standard policy, so cookies are not sent to other hosts, and expi
 - Browsing continues even if saving or loading fails (in that case, cookies are kept only while running).
 - There is no feature to list or edit cookies.
 
+## Configuration
+
+The configuration file is `~/.config/ktb/config.toml` (`$XDG_CONFIG_HOME/ktb/config.toml` if the environment variable `XDG_CONFIG_HOME` is set, or the file at the path given in the environment variable `KTB_CONFIG_FILE`). KTB works without the file.
+
+```toml
+[ui]
+language = "ja"
+```
+
+The display language can be `en` (English), `ja` (Japanese), `zh` (Chinese), or `ko` (Korean).
+When `language` is omitted, it is decided by checking the following in order. If none of them is available, it is `en`.
+
+1. `[ui] language` in the configuration file
+2. Environment variables (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, then `LANG`)
+3. The OS locale
+
 ## Limitations
 
 - Only HTML and plain text over http and https can be opened (up to 5MB).
@@ -185,6 +201,7 @@ just test   # if you use just
 
 - `ktb.py`: the launch file.
 - `tui_browser/browser_core.py`: HTML parsing, URL resolution, history. Independent of the screen and networking.
+- `tui_browser/i18n.py`: display language detection and UI strings (en/ja/zh/ko).
 - `tui_browser/installer.py`: installation of the `ktb` command.
 - `tui_browser/app.py`: the screen (Textual), networking (urllib.request), and images (Pillow and [textual-image](https://github.com/lnqs/textual-image)).
 

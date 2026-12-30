@@ -162,6 +162,22 @@ kittyの画像表示の方式(Unicodeプレースホルダー)かSixelに対応�
 - 保存や読み込みに失敗しても閲覧は続けられます(その場合、クッキーは起動中だけ保持されます)。
 - クッキーの一覧表示や編集の機能はありません。
 
+## 設定
+
+設定ファイルは`~/.config/ktb/config.toml`です(環境変数`XDG_CONFIG_HOME`があれば`$XDG_CONFIG_HOME/ktb/config.toml`、環境変数`KTB_CONFIG_FILE`にパスを指定すればそのファイル)。ファイルがなくても動きます。
+
+```toml
+[ui]
+language = "ja"
+```
+
+表示言語は`en`(英語)、`ja`(日本語)、`zh`(中国語)、`ko`(韓国語)に対応しています。
+`language`を省略したときは、次の順に調べて決めます。どれも分からなければ`en`です。
+
+1. 設定ファイルの`[ui] language`
+2. 環境変数(`LANGUAGE`、`LC_ALL`、`LC_MESSAGES`、`LANG`の順)
+3. OSのロケール
+
 ## 制限
 
 - 開けるのはhttpとhttpsの、HTMLとプレーンテキストだけです(5MBまで)。
@@ -185,6 +201,7 @@ just test   # justを使う場合
 
 - `ktb.py`: 起動用のファイル。
 - `tui_browser/browser_core.py`: HTMLの解析、URLの解決、履歴。画面と通信には依存しません。
+- `tui_browser/i18n.py`: 表示言語の決定と、文言の翻訳(en/ja/zh/ko)。
 - `tui_browser/installer.py`: `ktb`コマンドのインストール。
 - `tui_browser/app.py`: 画面(Textual)、通信(urllib.request)、画像(Pillowと[textual-image](https://github.com/lnqs/textual-image))。
 

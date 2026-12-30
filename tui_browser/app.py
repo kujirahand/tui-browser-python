@@ -65,6 +65,7 @@ from tui_browser.browser_core import (
     remove_control_chars,
     url_from_input,
 )
+from tui_browser.i18n import detect_language, set_language, t
 from tui_browser.installer import InstallError, install_command
 
 # --- 通信 -------------------------------------------------------------------
@@ -294,7 +295,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         try:
             newurl = normalize_url(newurl)
         except InvalidURLError as error:
-            raise FetchError(f"リダイレクト先を開けません: {error}") from error
+            raise FetchError(t("fetch.redirect_blocked", error=error)) from error
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -369,15 +370,15 @@ def decode_image(body: bytes) -> PILImage.Image:
     try:
         with PILImage.open(io.BytesIO(body), formats=_IMAGE_FORMATS) as source:
             if source.width * source.height > MAX_IMAGE_PIXELS:
-                raise FetchError("画像が大きすぎます")
+                raise FetchError(t("fetch.image_too_large"))
             if min(source.size) < MIN_IMAGE_SIDE:
-                raise FetchError("画像が小さすぎます")
+                raise FetchError(t("fetch.image_too_small"))
             source.draft("RGB", (_STORED_IMAGE_SIDE, _STORED_IMAGE_SIDE))
             image = ImageOps.exif_transpose(source).convert("RGBA")
     except FetchError:
         raise
     except Exception as error:  # 壊れた画像では、Pillowがさまざまな例外を送出する
-        raise FetchError(f"画像を読み取れません: {error}") from error
+        raise FetchError(t("fetch.image_unreadable", error=error)) from error
     image.thumbnail((_STORED_IMAGE_SIDE, _STORED_IMAGE_SIDE))
     # Webの画像は白い背景を想定していることが多く、暗い端末では見えなくなる
     result = PILImage.new("RGB", image.size, "white")
@@ -426,10 +427,10 @@ def _download(
             # Content-Typeがないと、get_content_type()はtext/plainを返す
             content_type = headers.get_content_type() if "Content-Type" in headers else "text/html"
             if content_type not in content_types:
-                raise FetchError(f"表示できない種類のデータです: {content_type}")
+                raise FetchError(t("fetch.unsupported_type", content_type=content_type))
             encoding = headers.get("Content-Encoding", "identity").strip().lower()
             if encoding not in ("", "identity"):
-                raise FetchError(f"対応していない圧縮形式です: {encoding}")
+                raise FetchError(t("fetch.unsupported_encoding", encoding=encoding))
             body = _read_body(response, deadline, max_bytes)
             final_url = normalize_url(response.geturl())
             # リダイレクト先に#以降がなければ、元のURLのものを引き継ぐ
@@ -443,16 +444,16 @@ def _download(
     except InvalidURLError as error:
         raise FetchError(str(error)) from error
     except TimeoutError as error:
-        raise FetchError("時間内に応答がありませんでした") from error
+        raise FetchError(t("fetch.timeout")) from error
     except urllib.error.URLError as error:
         if isinstance(error.reason, TimeoutError):
-            raise FetchError("時間内に応答がありませんでした") from error
+            raise FetchError(t("fetch.timeout")) from error
         if isinstance(error.reason, ssl.SSLCertVerificationError):
             reason = error.reason.verify_message
-            raise FetchError(f"サーバーの証明書を確認できません: {reason}") from error
-        raise FetchError(f"接続できませんでした: {error.reason}") from error
+            raise FetchError(t("fetch.certificate", reason=reason)) from error
+        raise FetchError(t("fetch.connect_failed", reason=error.reason)) from error
     except (OSError, HTTPException) as error:
-        raise FetchError(f"通信に失敗しました: {error or type(error).__name__}") from error
+        raise FetchError(t("fetch.comm_failed", error=error or type(error).__name__)) from error
 
 
 def _read_body(response, deadline: float, max_bytes: int) -> bytes:
@@ -461,13 +462,13 @@ def _read_body(response, deadline: float, max_bytes: int) -> bytes:
     while chunk := response.read1(_CHUNK_BYTES):
         body += chunk
         if len(body) > max_bytes:
-            raise FetchError(f"データが大きすぎます(上限{max_bytes:,}バイト)")
+            raise FetchError(t("fetch.too_big", max_bytes=max_bytes))
         if time.monotonic() > deadline:
             raise TimeoutError
     expected = response.headers.get("Content-Length", "")
     if expected.isdecimal() and "Transfer-Encoding" not in response.headers:
         if len(body) < int(expected):
-            raise FetchError("通信が途中で切れました")
+            raise FetchError(t("fetch.cut_off"))
     return bytes(body)
 
 
@@ -808,7 +809,7 @@ def _render_records(table: Table, width: int, badged: set[int]) -> list[Content]
             if row_name is not None:
                 value = Content.assemble(row_name, ": ", value)
             elif not table.is_title_row(row):
-                default = [Content.styled(f"列{cell.column + 1}", Style(bold=True))]
+                default = [Content.styled(t("table.column", n=cell.column + 1), Style(bold=True))]
                 name = Content(" ").join(names.get(cell.column, default))
                 value = Content.assemble(name, ": ", value)
             first, *_ = _wrap(value, width)
@@ -869,7 +870,7 @@ def layout_page(
                 lines += [Content(prefix.rstrip())] * size[1]
         previous = block
     if not lines:
-        return Content("(表示できる本文がありません)"), [], []
+        return Content(t("page.empty")), [], []
     return Content("\n").join(lines), starts, places
 
 
@@ -1053,20 +1054,20 @@ class NavButton(Static):
         self.post_message(self.Pressed(self))
 
 
-# 下部バーのボタン: (id, 表示, 押したときの動作)
+# 下部バーのボタン: (id, 表示の翻訳キー, 押したときの動作)。
+# 言語は起動時に決まるので、表示はcompose()でt()に通す
 _NAV_BUTTONS = (
-    ("nav-reload", "[●] 再読込", "reload"),
-    ("nav-back", "[←] 戻る", "back"),
-    ("nav-forward", "[→] 進む", "forward"),
-    ("nav-address", "[i] URL/検索語句入力", "focus_address"),
-    ("nav-command", "[:] コマンド", "command_mode"),
-    ("nav-quit", "[q] 終了", "quit"),
+    ("nav-reload", "nav.reload", "reload"),
+    ("nav-back", "nav.back", "back"),
+    ("nav-forward", "nav.forward", "forward"),
+    ("nav-address", "nav.address", "focus_address"),
+    ("nav-command", "nav.command", "command_mode"),
+    ("nav-quit", "nav.quit", "quit"),
 )
 
 
 # コマンドモードで見せる候補。openだけは、続けてURLを打てるよう入力欄に残す
 _COMMAND_CHIPS = ("back", "forward", "reload", "toggle", "open", "q")
-_HEADER_EMPTY = "KTB | URLを入力してください"
 
 
 class MiniBrowser(App[None]):
@@ -1143,8 +1144,10 @@ class MiniBrowser(App[None]):
         image_fetcher: ImageFetcher = fetch_image,
         images_enabled: bool = True,
         poster: Poster = fetch_page_post,
+        language: str | None = None,
     ) -> None:
         super().__init__()
+        set_language(language if language is not None else detect_language())
         self.history = History()
         self.page: Page | None = None  # 開いているページの全体
         self.view: Page | None = None  # 表示している範囲。pageかpage.main
@@ -1172,10 +1175,10 @@ class MiniBrowser(App[None]):
         self._pending_link_digit: str | None = None  # 本文で打った、リンク番号の1桁目
 
     def compose(self) -> ComposeResult:
-        yield Static(_HEADER_EMPTY, id="header", markup=False)
+        yield Static(t("header.empty"), id="header", markup=False)
         # ページを開くまでは、入力欄を出しておく
         with Horizontal(id="address-line", classes="active"):
-            yield Input(placeholder="URL、検索語句、またはリンクの番号", id="address")
+            yield Input(placeholder=t("address.placeholder"), id="address")
         # 最初のページを開くまで、本文はフォーカスを受け取らない
         with Body(id="body", can_focus=False):
             yield PageView(self._image_support)
@@ -1190,10 +1193,10 @@ class MiniBrowser(App[None]):
             yield Input(id="form-input")
         # ボタンと表示範囲と状態を1行に並べる。幅が足りなければ、右端の状態が省略される
         with Horizontal(id="bar"):
-            for button_id, label, _ in _NAV_BUTTONS:
-                yield NavButton(label, id=button_id)
+            for button_id, label_key, _ in _NAV_BUTTONS:
+                yield NavButton(t(label_key), id=button_id)
             yield Static("", id="mode", markup=False)
-            yield Static("URLを入力してEnterを押してください", id="status", markup=False)
+            yield Static(t("status.initial"), id="status", markup=False)
 
     def on_mount(self) -> None:
         address = self.query_one("#address", Input)
@@ -1240,14 +1243,14 @@ class MiniBrowser(App[None]):
         elif event.character in _VI_KEYS:
             self.action_scroll_body(_VI_KEYS[event.character])
         else:
-            self._show_status("URLを入力するには、Ctrl+Lを押してください")
+            self._show_status(t("status.press_ctrl_l"))
         return True
 
     def _type_link_digit(self, digit: str) -> None:
         """本文で打った数字。1桁目は覚えておき、2桁目でそのリンクを開く。"""
         if self._pending_link_digit is None:
             self._pending_link_digit = digit
-            self._show_status(f"リンク番号: {digit}(もう1桁入力してください)")
+            self._show_status(t("status.link_digit", digit=digit))
             return
         text = self._pending_link_digit + digit
         self._pending_link_digit = None
@@ -1271,50 +1274,50 @@ class MiniBrowser(App[None]):
         self._pending_link_digit = None  # クリックで開いたときも、入力途中の1桁目は破棄する
         url =self.view.link_url(number) if self.view else None
         if url is None:
-            self._show_status("その番号のリンクはありません", error=True)
+            self._show_status(t("status.no_such_link"), error=True)
         elif is_same_page_link(self.page.url, url):
             # 取得し直さず、履歴にも追加しない
             if self._go_to_fragment(urldefrag(url).fragment):
                 self.action_focus_body()
-                self._show_status(f"[{number}]の位置に移動しました")
+                self._show_status(t("status.moved_to", number=number))
             else:
-                message = f"[{number}]の移動先が、このページの中に見つかりません"
+                message = t("status.fragment_not_found", number=number)
                 self._show_status(message, error=True)
         else:
             self._load(url, Navigation.VISIT)
 
     def action_back(self) -> None:
-        self._move(Navigation.BACK, "これより前のページはありません")
+        self._move(Navigation.BACK, t("status.no_back"))
 
     def action_forward(self) -> None:
-        self._move(Navigation.FORWARD, "これより先のページはありません")
+        self._move(Navigation.FORWARD, t("status.no_forward"))
 
     def action_reload(self) -> None:
-        self._move(Navigation.RELOAD, "再読込するページがありません")
+        self._move(Navigation.RELOAD, t("status.no_reload"))
 
     def action_toggle_view(self) -> None:
         if self.page is None:
-            self._show_status("表示しているページがありません", error=True)
+            self._show_status(t("status.no_page"), error=True)
         elif self.page.main is None:
-            self._show_status("本文が見つからないため、ページ全体を表示しています")
+            self._show_status(t("status.no_main"))
         else:
             self._show_view(self.page.main if self.view is self.page else self.page)
             self._show_summary()
 
     def action_toggle_images(self) -> None:
         if self._image_support is None:
-            self._show_status("この端末では画像を表示できません", error=True)
+            self._show_status(t("status.images_unsupported"), error=True)
             return
         self._images_enabled = not self._images_enabled
         if self._images_enabled:
-            self._show_status("画像をONにしました")
+            self._show_status(t("status.images_on"))
             self._load_images()
         else:
             self._image_generation += 1  # 取得中のスレッドを止める
             self._images = {}
             self._requested_images = set()
             self._redraw_view()
-            self._show_status("画像をOFFにしました")
+            self._show_status(t("status.images_off"))
         if self.view is not None:
             self._show_mode()
 
@@ -1410,7 +1413,7 @@ class MiniBrowser(App[None]):
             if argument:
                 self._open_input(argument)
             else:
-                self._show_status(f"URLを指定してください: {name} <URL>", error=True)
+                self._show_status(t("command.need_url", name=name), error=True)
             return
         if name == "submit":
             self._command_submit(argument)
@@ -1428,9 +1431,9 @@ class MiniBrowser(App[None]):
         }
         action = actions.get(name)
         if action is None:
-            self._show_status(f"不明なコマンドです: {text}", error=True)
+            self._show_status(t("command.unknown", text=text), error=True)
         elif argument:
-            self._show_status(f"{name}には引数を付けられません: {text}", error=True)
+            self._show_status(t("command.no_args", name=name, text=text), error=True)
         else:
             action()
 
@@ -1440,14 +1443,14 @@ class MiniBrowser(App[None]):
         """欄のクリック。欄の種類に応じて、送信、切り替え、編集を行う。"""
         location = self.view.form_location(number) if self.view else None
         if location is None:
-            self._show_status("その番号の欄はありません", error=True)
+            self._show_status(t("form.no_such_field"), error=True)
             return
         form_index, field_index = location
         form = self.view.forms[form_index]
         field = form.fields[field_index]
         kind = field.type
         if field.disabled:
-            self._show_status(f"[F{number}]は無効な欄です", error=True)
+            self._show_status(t("form.disabled_field", number=number), error=True)
         elif kind in ("submit", "image"):
             self._submit_form(form_index, field_index)
         elif kind == "checkbox":
@@ -1462,13 +1465,13 @@ class MiniBrowser(App[None]):
                         self._set_field(form_index, index, False)
             self._redraw_view()
         elif kind == "select" and field.multiple:
-            self._show_status("複数選択のセレクトは編集できません", error=True)
+            self._show_status(t("form.multiple_select"), error=True)
         elif kind == "select":
             self._cycle_select(number, form_index, field_index)
         elif kind in ("reset", "button"):
-            self._show_status(f"[F{number}]のボタンには対応していません", error=True)
+            self._show_status(t("form.button_unsupported", number=number), error=True)
         elif kind == "file":
-            self._show_status("ファイルの選択には対応していません", error=True)
+            self._show_status(t("form.file_unsupported_status"), error=True)
         else:
             self._open_form_edit(number, form_index, field_index)
 
@@ -1499,7 +1502,7 @@ class MiniBrowser(App[None]):
         field = self.view.forms[form_index].fields[field_index]
         candidates = [i for i in range(len(field.options)) if i not in field.disabled_options]
         if not candidates:
-            self._show_status(f"[F{number}]には選べる項目がありません", error=True)
+            self._show_status(t("form.no_options", number=number), error=True)
             return
         current = self._field_override(form_index, field_index, None)
         if isinstance(current, tuple):
@@ -1551,16 +1554,16 @@ class MiniBrowser(App[None]):
         """:submit [N] — N番目(省略なら最初)のフォームを、submitを押さずに送信する。"""
         forms = self.view.forms if self.view else ()
         if not forms:
-            self._show_status("送信できるフォームがありません", error=True)
+            self._show_status(t("form.none_to_submit"), error=True)
             return
         index = 0
         if argument:
             if not argument.isdecimal() or len(argument) > 9:
-                self._show_status("フォームの番号を指定してください: submit [N]", error=True)
+                self._show_status(t("form.need_number"), error=True)
                 return
             index = int(argument) - 1
             if not 0 <= index < len(forms):
-                self._show_status("その番号のフォームはありません", error=True)
+                self._show_status(t("form.no_such_form"), error=True)
                 return
         self._submit_form(index, None)
 
@@ -1569,21 +1572,21 @@ class MiniBrowser(App[None]):
         number_text, *rest = argument.split(maxsplit=1) or [""]
         match = re.fullmatch(r"\[?[Ff]?(\d{1,9})\]?", number_text)
         if match is None:
-            self._show_status("欄の番号を指定してください: fill F番号 値", error=True)
+            self._show_status(t("form.need_field_number"), error=True)
             return
         number = int(match.group(1))
         location = self.view.form_location(number) if self.view else None
         if location is None:
-            self._show_status("その番号の欄はありません", error=True)
+            self._show_status(t("form.no_such_field"), error=True)
             return
         form_index, field_index = location
         field = self.view.forms[form_index].fields[field_index]
         value = rest[0] if rest else ""
         if field.disabled:
-            self._show_status(f"[F{number}]は無効な欄です", error=True)
+            self._show_status(t("form.disabled_field", number=number), error=True)
             return
         if field.type == "select" and field.multiple:
-            self._show_status("複数選択のセレクトは編集できません", error=True)
+            self._show_status(t("form.multiple_select"), error=True)
             return
         if field.type == "select":
             candidates = [i for i in range(len(field.options)) if i not in field.disabled_options]
@@ -1591,26 +1594,26 @@ class MiniBrowser(App[None]):
             if chosen is None:
                 chosen = next((i for i in candidates if field.options[i][1] == value), None)
             if chosen is None:
-                self._show_status(f"[F{number}]に「{value}」という項目はありません", error=True)
+                self._show_status(t("form.no_such_item", number=number, value=value), error=True)
                 return
             self._set_field(form_index, field_index, chosen)
         elif field.type == "password":
             # コマンドの入力は隠されないので、パスワードは編集行で入れてもらう
-            message = f"[F{number}]はパスワードの欄です。クリックして、画面の下の編集行で入力してください"
+            message = t("form.password_field", number=number)
             self._show_status(message, error=True)
             return
         elif field.type in _NO_FILL_TYPES:
-            self._show_status(f"[F{number}]には:fillで値を入れられません", error=True)
+            self._show_status(t("form.cannot_fill", number=number), error=True)
             return
         else:
             self._set_field(form_index, field_index, value)
         self._redraw_view()
-        self._show_status(f"[F{number}]に値を入れました")
+        self._show_status(t("form.filled", number=number))
 
     def _submit_form(self, form_index: int, submitter: int | None) -> None:
         form = self.view.forms[form_index]
         if form.incomplete:
-            message = "欄や項目が多すぎて読み切れなかったため、このフォームは送信できません"
+            message = t("form.incomplete")
             self._show_status(message, error=True)
             return
         overrides = {}
@@ -1624,7 +1627,7 @@ class MiniBrowser(App[None]):
             self._show_status(str(error), error=True)
             return
         if method == "POST" and self._posting:
-            self._show_status("送信中です。結果が届くまで、次の送信はできません", error=True)
+            self._show_status(t("form.already_sending"), error=True)
             return
         self._load(url, Navigation.VISIT, body=body, sending=True)
 
@@ -1659,7 +1662,7 @@ class MiniBrowser(App[None]):
         self._address_at_request = self.query_one("#address", Input).value
         self._address_focused_while_loading = False
         self._address_focused_at_load = self._address_has_focus()
-        self._show_status(f"{'送信中' if sending else '取得中'}: {url}")
+        self._show_status(t("status.sending" if sending else "status.fetching", url=url))
         # Textualのスレッドワーカーは終了時に通信の完了を待つため、
         # すぐに終了できるデーモンスレッドを使う
         threading.Thread(
@@ -1677,7 +1680,7 @@ class MiniBrowser(App[None]):
         except FetchError as error:
             result = str(error)
         except Exception as error:  # 想定外でも「取得中」のまま止まらないようにする
-            result = f"ページを処理できませんでした: {type(error).__name__}: {error}"
+            result = t("status.process_failed", error=f"{type(error).__name__}: {error}")
         try:
             self.post_message(self.FetchFinished(request_id, result))
         except RuntimeError:
@@ -1691,7 +1694,7 @@ class MiniBrowser(App[None]):
         if message.request_id != self._request_id:
             return
         if isinstance(message.result, str):
-            self._show_status(f"エラー: {message.result}", error=True)
+            self._show_status(t("status.error", message=message.result), error=True)
             return
 
         page = message.result
@@ -1784,9 +1787,9 @@ class MiniBrowser(App[None]):
 
     def _show_mode(self) -> None:
         """下部バーのボタンの右に、表示している範囲と、画像がOFFであることを表示する。"""
-        mode = " [ページ全体]" if self.view is self.page else " [本文のみ]"
+        mode = t("mode.page") if self.view is self.page else t("mode.main")
         if not self._images_enabled:
-            mode += " [画像OFF]"
+            mode += t("mode.images_off")
         self.query_one("#mode", Static).update(mode)
 
     def _go_to_fragment(self, fragment: str) -> bool:
@@ -1809,15 +1812,16 @@ class MiniBrowser(App[None]):
             self.query_one("#body", VerticalScroll).scroll_to(y=line, animate=False)
 
     def _show_summary(self) -> None:
-        self._show_status(f"{self.view.title or '(無題)'} — リンク{len(self.view.links)}件")
+        title = self.view.title or t("page.untitled")
+        self._show_status(t("page.summary", title=title, count=len(self.view.links)))
         self._show_header()
 
     def _show_header(self) -> None:
         """画面上部に、タイトルとURLを表示する。"""
         if self.page is None or self.view is None:
-            text = _HEADER_EMPTY
+            text = t("header.empty")
         else:
-            text = f"{self.view.title or '(無題)'} | {self.page.url}"
+            text = f"{self.view.title or t('page.untitled')} | {self.page.url}"
         # タイトルには、サーバーから届いた文字が含まれる
         self.query_one("#header", Static).update(remove_control_chars(text).replace("\n", " "))
 
@@ -1829,23 +1833,26 @@ class MiniBrowser(App[None]):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="ktb", description="ターミナルの中で動く小さなWebブラウザ")
-    parser.add_argument("url", nargs="?", help="最初に開くページのURL")
-    parser.add_argument(
-        "--install", action="store_true", help="ktbコマンドをPATHにインストールして終了する"
-    )
-    parser.add_argument("--no-images", action="store_true", help="画像を取得も表示もしない")
+    language = detect_language()
+    set_language(language)
+    parser = argparse.ArgumentParser(prog="ktb", description=t("cli.description"))
+    parser.add_argument("url", nargs="?", help=t("cli.url_help"))
+    parser.add_argument("--install", action="store_true", help=t("cli.install_help"))
+    parser.add_argument("--no-images", action="store_true", help=t("cli.no_images_help"))
     args = parser.parse_args()
     if args.install:
         if args.url is not None:
-            parser.error("--installとURLは同時に指定できません")
+            parser.error(t("cli.install_with_url"))
         if args.no_images:
-            parser.error("--installと--no-imagesは同時に指定できません")
+            parser.error(t("cli.install_with_no_images"))
         try:
             print(install_command())
         except InstallError as error:
             sys.exit(str(error))
         return
     MiniBrowser(
-        args.url, image_support=detect_image_support(), images_enabled=not args.no_images
+        args.url,
+        image_support=detect_image_support(),
+        images_enabled=not args.no_images,
+        language=language,
     ).run()
