@@ -35,7 +35,16 @@ from textual.color import Color
 from textual.containers import Horizontal, VerticalScroll
 from textual.content import Content
 from textual.content import Span as StyleSpan
-from textual.events import Click, DescendantBlur, Event, Key, Paste, Resize
+from textual.events import (
+    Click,
+    DescendantBlur,
+    DescendantFocus,
+    Event,
+    Key,
+    MouseUp,
+    Paste,
+    Resize,
+)
 from textual.message import Message
 from textual.style import Style
 from textual.widget import Widget
@@ -1172,6 +1181,8 @@ class MiniBrowser(App[None]):
         self._requested_images: set[str] = set()
         self._image_generation = 0  # 画像をOFFにするたびに増やす
         self._image_redraw_pending = False
+        self._address_hide_pending = False  # クリック中に外れたアドレス行を、Clickの後で隠す
+        self._address_hide_generation = 0  # 保留が変わるたびに増やす(古いタイマーの無効化用)
         self._pending_link_digit: str | None = None  # 本文で打った、リンク番号の1桁目
 
     def compose(self) -> ComposeResult:
@@ -1394,7 +1405,49 @@ class MiniBrowser(App[None]):
         elif event.widget.id == "address" and self.query_one(Body).can_focus:
             # クリックなどで本文へ移ったときに、入力行が残り続けないようにする。
             # ページを開く前は、戻る先がなくならないよう出したままにする
+            if self.screen._mouse_down_offset is not None:
+                # マウスボタンを押している間に行を消すと、本文が1行上へずれ、
+                # 離したときに押した位置と別の部品になってClickが発生しない。
+                # クリックの処理が終わるまで待つ
+                self._address_hide_pending = True
+                self._address_hide_generation += 1
+            else:
+                self.query_one("#address-line").remove_class("active")
+
+    def on_descendant_focus(self, event: DescendantFocus) -> None:
+        # 保留中にアドレスへ戻ったら、古い保留を持ち越さない
+        if event.widget.id == "address":
+            self._address_hide_pending = False
+            self._address_hide_generation += 1
+
+    def _flush_address_hide_pending(self, generation: int | None = None) -> None:
+        """保留していたアドレス行の非表示を実行する(冪等)。
+
+        generation を渡した場合、予約時点から保留が変わっていれば何もしない。
+        """
+        if not self._address_hide_pending:
+            return
+        if generation is not None and generation != self._address_hide_generation:
+            return
+        if self.screen._mouse_down_offset is not None:
+            # 押下中の保留は、その操作自身のClick/MouseUp予約が解消する
+            return
+        self._address_hide_pending = False
+        if not self._address_has_focus() and self.query_one(Body).can_focus:
             self.query_one("#address-line").remove_class("active")
+
+    def on_mouse_up(self, event: MouseUp) -> None:
+        # Click の配送(Pilot ではMouseUpの後にレイアウトを見て宛先が決まる)より
+        # 先に隠すと着地点がずれるため、Clickの処理が終わる頃まで待つ。
+        # Clickが無いドラッグでも、この予約で最終的に隠れる
+        # 予約時点の世代を渡し、その後に保留が変わったら古い予約は無効にする
+        if self._address_hide_pending:
+            generation = self._address_hide_generation
+            self.set_timer(0.1, lambda: self._flush_address_hide_pending(generation))
+
+    def on_click(self, event: Click) -> None:
+        # MouseUpを経ないClick配送への保険(二重実行しても無害)
+        self._flush_address_hide_pending()
 
     def _execute_command(self, text: str) -> None:
         """「:」のあとに入力されたコマンドを実行する。"""
