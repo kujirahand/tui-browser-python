@@ -290,17 +290,25 @@ _HEADING_STYLES = [
     Style(bold=True, foreground=Color.parse(text), background=Color.parse(background))
     for text, background in _HEADING_COLORS
 ]
+# ANSIカラーなので、実際の色は端末のパレットで決まる(rgbの値は(0, 0, 255)のまま)
+_LINK_COLOR = Color.parse("ansi_bright_blue")
 _QUOTE_BAR = "│ "
 _COLUMN_SEPARATOR = " │ "
 _MIN_TEXT_WIDTH = 4
 
 
 def render_spans(spans: tuple[Span, ...], base: Style = Style()) -> Content:
-    """リンクに下線とクリックの動作を付ける。"""
+    """リンクに青文字と下線とクリックの動作を付ける。
+
+    文字色が既に決まっている文字(見出しなど)は、青が背景と合わないことがあるため、
+    文字色を変えず下線だけにする。
+    """
     parts = []
     for span in spans:
         style = base
         if span.link is not None:
+            if base.foreground is None:
+                style += Style(foreground=_LINK_COLOR)
             style += Style(underline=True)
             style += Style.from_meta({"@click": f"app.open_link({span.link})"})
         parts.append((span.text, style))
