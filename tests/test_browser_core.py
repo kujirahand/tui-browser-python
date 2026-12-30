@@ -1,15 +1,21 @@
 import time
+from dataclasses import replace
 
 import pytest
 
 from tui_browser.browser_core import (
     BlockKind,
+    Form,
+    FormField,
     History,
     InvalidURLError,
     Navigation,
     Nest,
     Span,
+    build_form_request,
     decode_body,
+    form_data,
+    format_field_text,
     is_same_page_link,
     link_number_from_input,
     normalize_url,
@@ -531,3 +537,515 @@ def test_images_in_table():
     html = '<table><tr><td rowspan=2><img src="/a.png"><td>x<tr><td><img src="/b.png"></table>'
     [block] = parse_html(html, BASE).blocks
     assert block.images == ("https://example.com/a.png", "https://example.com/b.png")
+
+
+# フォーム
+
+
+def form_of(html: str, url: str = BASE) -> tuple:
+    page = parse_html(html, url)
+    [form] = page.forms
+    return page, form
+
+
+def test_form_fields_are_parsed():
+    html = (
+        '<form action="/search" method="POST"><p>名前 <input name="q" value="猫">'
+        '<input type="Password" name="pw" value="abc"><input type="hidden" name="t" value="1">'
+        '<input type="checkbox" name="c" checked><input type="radio" name="r" value="a">'
+        '<textarea name="m">\n一行目\n二行目</textarea>'
+        '<button>送る</button><button type="reset">戻す</button>'
+        '<input type="submit" value="検索"><input type="file" name="f"></p></form>'
+    )
+    page, form = form_of(html)
+    assert form.action == "https://example.com/search"
+    assert form.method == "post"
+    assert form.enctype == "application/x-www-form-urlencoded"
+    assert form.fields == (
+        FormField("q", "text", "猫"),
+        FormField("pw", "password", "abc"),
+        FormField("t", "hidden", "1"),
+        FormField("c", "checkbox", "on", checked=True),
+        FormField("r", "radio", "a"),
+        FormField("m", "textarea", "一行目\n二行目"),
+        FormField("", "submit", "", label="送る"),
+        FormField("", "reset", "", label="戻す"),
+        FormField("", "submit", "検索", label="検索"),
+        FormField("f", "file", ""),
+    )
+    [block] = page.blocks
+    forms = [span for span in block.spans if span.form is not None]
+    # hiddenは表示しないので、番号も付かない
+    assert [span.form for span in forms] == list(range(1, 10))
+    assert [span.text for span in forms] == [
+        "[F1]q: 猫",
+        "[F2]pw: ●●●",
+        "[F3][x] c",
+        "[F4](○) r",
+        "[F5]m: 一行目↵二行目",  # 改行は1行で表示する
+        "[F6][送る]",
+        "[F7][戻す]",
+        "[F8][検索]",
+        "[F9]f: (ファイルは未対応)",
+    ]
+    assert block.text.startswith("名前 [F1]q: 猫 [F2]")
+    assert page.form_location(1) == (0, 0)
+    assert page.form_location(3) == (0, 3)  # hiddenを飛ばす
+    assert page.form_location(10) is None
+    assert page.form_location(0) is None
+
+
+@pytest.mark.parametrize(
+    ("attrs", "action", "method"),
+    [
+        ("", "https://example.com/dir/page.html?x=1", "get"),
+        ('action=" " method="put"', "https://example.com/dir/page.html?x=1", "get"),
+        ('action="next#top" method="get"', "https://example.com/dir/next#top", "get"),
+        ('action="javascript:void(0)"', "", "get"),
+    ],
+)
+def test_form_action_and_method(attrs, action, method):
+    _, form = form_of(f"<form {attrs}><input name=a></form>", BASE + "?x=1#frag")
+    assert (form.action, form.method) == (action, method)
+
+
+def test_select_defaults():
+    html = (
+        "<form><select name=a><option>  一  </option><option value=2>二</select>"
+        "<select name=b><option value=1>一<option value=2 selected>二<option value=3>三</select>"
+        "<select name=c multiple><option selected>x<option>y<option selected>z</select>"
+        "<select name=d></select></form>"
+    )
+    page, form = form_of(html)
+    a, b, c, d = form.fields
+    assert (a.value, a.options) == ("一", (("一", "一"), ("2", "二")))
+    assert b.value == "2"
+    assert c.multiple and c.selected == ("x", "z")
+    assert [format_field_text(field, i + 1) for i, field in enumerate(form.fields)] == [
+        "[F1]a: 一",
+        "[F2]b: 二",
+        "[F3]c: x,z",
+        "[F4]d: ____",
+    ]
+    assert page.blocks[0].text == "[F1]a: 一 [F2]b: 二 [F3]c: x,z [F4]d: ____"
+
+
+def test_controls_outside_form_are_plain():
+    page = parse_html("<p>前<button>押す</button><select><option>甲</select>後</p>", BASE)
+    assert page.forms == ()
+    assert page.blocks[0].text == "前押す 甲後"
+    assert all(span.form is None for span in page.blocks[0].spans)
+
+
+def test_nested_form_belongs_to_outer():
+    html = (
+        '<form action="/a"><input name=x><form action="/b"><input name=y></form>'
+        "<input name=z></form><form action=/c><input name=w></form>"
+    )
+    page = parse_html(html, BASE)
+    assert [form.action for form in page.forms] == ["https://example.com/a", "https://example.com/c"]
+    # 内側の<form>は無視され、最初の</form>で外側のformが閉じる。zはどのformにも属さない
+    assert [field.name for field in page.forms[0].fields] == ["x", "y"]
+    assert [field.name for form in page.forms for field in form.fields] == ["x", "y", "w"]
+
+
+def test_main_view_has_its_own_forms():
+    html = (
+        '<nav><form action="/s"><input name=q></form></nav>'
+        '<main><p>本文</p><form action="/c" method=post><input name=body></form></main>'
+    )
+    page = parse_html(html, BASE)
+    assert [form.action for form in page.forms] == ["https://example.com/s", "https://example.com/c"]
+    assert [form.action for form in page.main.forms] == ["https://example.com/c"]
+    assert page.main.blocks[1].text == "[F1]body: ____"
+    assert page.form_location(2) == (1, 0)
+    assert page.main.form_location(1) == (0, 0)
+    # 表示の範囲が変わっても、同じ欄は同じキーになる
+    assert page.form_field_key(1, 0) == page.main.form_field_key(0, 0)
+
+
+def test_form_around_main_is_kept():
+    html = '<form action="/all" method=post><nav>メニュー</nav><main><input name=q></main></form>'
+    page = parse_html(html, BASE)
+    assert page.main.forms == (
+        Form("https://example.com/all", "post", fields=(FormField("q"),)),
+    )
+    assert page.main.blocks[0].spans == (Span("[F1]q: ____", form=1),)
+
+
+def test_form_field_key_uses_positions():
+    page = parse_html("<form><input name=a><input name=b><input name=a></form>", BASE)
+    assert page.form_ids == (0,)
+    assert page.form_field_key(0, 2) == (0, 2)
+    assert page.form_field_key(0, 1) == (0, 1)
+
+
+def test_same_forms_have_separate_keys():
+    # action、method、nameが同じでも、別のformの欄は別のキーになる
+    html = (
+        '<main><form action="/a" method=post><input name=q></form>'
+        '<form action="/a" method=post><input type=password name=q></form></main>'
+    )
+    page = parse_html(html, BASE)
+    main = page.main
+    assert main.form_ids == (0, 1)
+    assert main.form_field_key(0, 0) != main.form_field_key(1, 0)
+    assert main.form_field_key(1, 0) == page.form_field_key(1, 0)
+    assert main.forms[1].fields[0].type == "password"
+
+
+def test_main_form_includes_fields_outside_main():
+    html = (
+        '<form action="/p" method=post><input type=hidden name=csrf value=tok>'
+        "<nav><input name=menu value=m></nav><main><p>本文</p><input name=q>"
+        '<input type=checkbox name=c checked></main><input type=hidden name=after value=1></form>'
+    )
+    page = parse_html(html, BASE)
+    main = page.main
+    assert main.forms == page.forms
+    assert main.form_ids == (0,)
+    # 番号は本文の中だけに付くが、欄の位置はページ全体のformの中を指す
+    assert main.field_locations == ((0, 2), (0, 3))
+    assert main.form_field_key(0, 2) == page.form_field_key(*page.form_location(2))
+    _, _, body = build_form_request(BASE, main.forms[0], {2: "猫"})
+    assert body == b"csrf=tok&menu=m&q=%E7%8C%AB&c=on&after=1"
+
+
+def test_main_forms_are_matched_in_order():
+    # 本文の外に、action、methodが同じで欄の違うformがあっても、正しいformに対応付ける
+    html = (
+        '<nav><form action="/s"><input name=other></form></nav>'
+        '<main><form action="/s"><input name=q></form></main>'
+    )
+    page = parse_html(html, BASE)
+    assert page.main.form_ids == (1,)
+    assert page.main.forms[0] == page.forms[1]
+
+
+def test_main_forms_are_matched_by_element():
+    # 本文の外に、action、method、欄名が同じでhiddenの値だけが違うformがあっても、
+    # 本文のformのhiddenを送る
+    html = (
+        '<nav><form action="/s" method=post><input type=hidden name=t value=nav>'
+        "<input name=q></form></nav>"
+        '<main><p>本文</p><form action="/s" method=post><input type=hidden name=t value=main>'
+        "<input name=q></form></main>"
+    )
+    page = parse_html(html, BASE)
+    main = page.main
+    assert main.form_ids == (1,)
+    assert main.field_locations == ((0, 1),)
+    _, _, body = build_form_request(BASE, main.forms[0], {1: "猫"})
+    assert body == b"t=main&q=%E7%8C%AB"
+
+
+def test_main_fields_are_matched_by_element():
+    # 同じformの中で、本文の前と本文の中に同じ属性の欄があっても、本文の中の欄に対応付ける
+    html = (
+        '<form action="/s"><nav><input name=q></nav>'
+        "<main><p>本文</p><input name=q></main></form>"
+    )
+    page = parse_html(html, BASE)
+    main = page.main
+    assert main.form_ids == (0,)
+    assert main.field_locations == ((0, 1),)
+    assert main.form_field_key(*main.form_location(1)) == page.form_field_key(*page.form_location(2))
+    url, _, _ = build_form_request(BASE, main.forms[0], {1: "x"})
+    assert url == "https://example.com/s?q=&q=x"
+
+
+def test_number_of_form_fields_is_limited():
+    page = parse_html("<form>" + "<input name=a>" * 600 + "</form>", BASE)
+    assert len(page.forms[0].fields) == 500
+    assert len(page.field_locations) == 500
+    assert page.forms[0].incomplete
+
+
+def test_number_of_options_is_limited():
+    page = parse_html("<form><select name=s>" + "<option>x" * 1100 + "</select></form>", BASE)
+    assert len(page.forms[0].fields[0].options) == 1000
+    assert page.forms[0].incomplete
+    assert not parse_html("<form><input name=a></form>", BASE).forms[0].incomplete
+
+
+def test_form_fields_in_table():
+    page = parse_html("<form><table><tr><th>名前<td><input name=n></table></form>", BASE)
+    [block] = page.blocks
+    assert block.table.rows[0][1].spans == (Span("[F1]n: ____", form=1),)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "checked", "expected"),
+    [
+        (FormField("q"), None, None, "[F3]q: ____"),
+        (FormField("q", value="a"), "b", None, "[F3]q: b"),
+        (FormField("", "search"), None, None, "[F3]search: ____"),
+        (FormField("p", "password", "secret"), None, None, "[F3]p: ●●●●●●"),
+        (FormField("p", "password", "secret"), "", None, "[F3]p: ____"),
+        (FormField("c", "checkbox"), None, True, "[F3][x] c"),
+        (FormField("c", "checkbox", checked=True), None, False, "[F3][ ] c"),
+        (FormField("r", "radio"), None, True, "[F3](●) r"),
+        (FormField("s", "select", "1", options=(("1", "一"), ("2", "二"))), "2", None, "[F3]s: 二"),
+        (FormField("", "submit"), None, None, "[F3][送信]"),
+        (FormField("", "submit", "行く"), None, None, "[F3][行く]"),
+        (FormField("", "button"), None, None, "[F3][button]"),
+        (FormField("q", value="a\x1b[31mb"), None, None, "[F3]q: a[31mb"),
+        (FormField("h", "hidden", "x"), None, None, ""),
+    ],
+)
+def test_format_field_text(field, value, checked, expected):
+    assert format_field_text(field, 3, value, checked) == expected
+
+
+def test_form_data_follows_successful_controls():
+    html = (
+        "<form><input name=a value=1><input name=b value=2 disabled><input value=3>"
+        "<input type=checkbox name=c value=on1><input type=checkbox name=d checked>"
+        "<input type=radio name=r value=x><input type=radio name=r value=y checked>"
+        "<input type=hidden name=h value=hv><input type=submit name=s value=s1>"
+        "<button name=s value=s2>二</button><input type=reset name=z><input type=file name=f>"
+        "<input type=button name=bt value=b><textarea name=t>本文</textarea>"
+        "<select name=sel><option disabled>no<option>yes</select></form>"
+    )
+    _, form = form_of(html)
+    assert form_data(form) == [
+        ("a", "1"), ("d", "on"), ("r", "y"), ("h", "hv"), ("t", "本文"), ("sel", "yes"),
+    ]  # fmt: skip
+    data = form_data(form, {0: "上書き", 3: True, 4: False, 5: True, 6: False}, submitter=9)
+    assert data == [
+        ("a", "上書き"), ("c", "on1"), ("r", "x"), ("h", "hv"), ("s", "s2"), ("t", "本文"),
+        ("sel", "yes"),
+    ]  # fmt: skip
+
+
+def test_form_data_select():
+    html = (
+        "<form><select name=a><option>1<option selected>2</select>"
+        "<select name=m multiple><option selected>x<option selected disabled>y<option>z</select>"
+        "<select name=e multiple><option>p</select></form>"
+    )
+    _, form = form_of(html)
+    assert form_data(form) == [("a", "2"), ("m", "x")]
+    assert form_data(form, {0: "1", 1: ("y", "z")}) == [("a", "1"), ("m", "z")]
+
+
+def test_build_form_request_get_replaces_query():
+    html = '<form action="/find?old=1#x"><input name=q value="猫 &amp; 犬"><input name=n value=a+b></form>'
+    _, form = form_of(html)
+    url, method, body = build_form_request(BASE, form)
+    assert url == "https://example.com/find?q=%E7%8C%AB+%26+%E7%8A%AC&n=a%2Bb"
+    assert (method, body) == ("GET", None)
+
+
+def test_build_form_request_post_encodes_body():
+    html = '<form action="/post#x" method=post enctype="multipart/form-data"><input name=q></form>'
+    _, form = form_of(html)
+    assert form.enctype == "multipart/form-data"
+    url, method, body = build_form_request(BASE, form, {0: "あ い&="})
+    assert url == "https://example.com/post"
+    assert method == "POST"
+    assert body == b"q=%E3%81%82+%E3%81%84%26%3D"
+
+
+def test_build_form_request_rejects_invalid_action():
+    _, form = form_of('<form action="javascript:go()"><input name=q></form>')
+    with pytest.raises(InvalidURLError):
+        build_form_request(BASE, form)
+
+
+def test_password_form_is_not_sent_by_get():
+    _, form = form_of("<form action=/login><input name=u><input type=password name=p></form>")
+    with pytest.raises(InvalidURLError, match="GET"):
+        build_form_request(BASE, form, {1: "secret"})
+    # 送信されないパスワードの欄(nameがない、disabled)なら送信できる
+    for attrs in ("", "name=p disabled"):
+        _, form = form_of(f"<form action=/login><input name=u><input type=password {attrs}></form>")
+        assert build_form_request(BASE, form)[1] == "GET"
+
+
+def test_password_form_is_not_sent_from_https_to_http():
+    html = '<form action="http://example.com/login" method=post><input type=password name=p></form>'
+    _, form = form_of(html)
+    with pytest.raises(InvalidURLError, match="http"):
+        build_form_request(BASE, form)
+    # httpのページからなら送信できる
+    http_page = "http://example.com/dir/page.html"
+    _, form = form_of(html, http_page)
+    assert build_form_request(http_page, form)[:2] == ("http://example.com/login", "POST")
+
+
+def test_only_last_checked_radio_is_checked():
+    html = (
+        "<form><input type=radio name=r value=a checked><input type=radio name=r value=b checked>"
+        "<input type=radio name=o value=c checked></form>"
+    )
+    page, form = form_of(html)
+    assert [field.checked for field in form.fields] == [False, True, True]
+    assert form_data(form) == [("r", "b"), ("o", "c")]
+    assert page.blocks[0].text == "[F1](○) r [F2](●) r [F3](●) o"
+
+
+def test_radio_outside_main_unchecks_main_radio():
+    html = (
+        "<form><main><p>本文</p><input type=radio name=r value=a checked></main>"
+        "<input type=radio name=r value=b checked></form>"
+    )
+    page = parse_html(html, BASE)
+    assert page.main.forms == page.forms
+    assert page.main.blocks[1].text == "[F1](○) r"
+
+
+def test_disabled_fieldset():
+    html = (
+        "<form><fieldset disabled><legend><input name=a></legend><legend><input name=b></legend>"
+        "<input name=c><textarea name=d></textarea><select name=e><option>1</select>"
+        "<button name=f>押す</button></fieldset><input name=g>"
+        "<fieldset disabled><fieldset><legend><input name=h></legend></fieldset></fieldset></form>"
+    )
+    _, form = form_of(html)
+    disabled = {field.name: field.disabled for field in form.fields}
+    # 最初のlegendの中だけはdisabledにならない。入れ子のfieldsetの中は外側に従う
+    assert disabled == {
+        "a": False, "b": True, "c": True, "d": True, "e": True, "f": True, "g": False, "h": True,
+    }  # fmt: skip
+    assert form_data(form) == [("a", ""), ("g", "")]
+
+
+def test_disabled_fieldset_around_main():
+    html = "<form><fieldset disabled><main><p>本文</p><input name=q></main></fieldset></form>"
+    page = parse_html(html, BASE)
+    assert page.main.forms[0].fields[0].disabled
+    assert page.main.form_ids == (0,)
+
+
+def test_disabled_optgroup():
+    _, form = form_of(
+        "<form><select name=s><optgroup label=g disabled><option>1<option>2</optgroup>"
+        "<optgroup label=h><option>3</optgroup></select></form>"
+    )
+    [field] = form.fields
+    assert field.disabled_options == (0, 1)
+    assert field.selected_options == (2,)
+    assert form_data(form) == [("s", "3")]
+
+
+@pytest.mark.parametrize(
+    ("select", "selected_options", "data"),
+    [
+        # 一覧で表示するselectは、selectedがなければ何も選ばれない
+        ("<select name=s size=3><option>1<option>2</select>", (), []),
+        ("<select name=s size=3><option>1<option selected>2</select>", (1,), [("s", "2")]),
+        ("<select name=s size=1><option>1<option>2</select>", (0,), [("s", "1")]),
+        # すべてdisabledなら、何も選ばれない
+        ("<select name=s><option disabled>1<option disabled>2</select>", (), []),
+        # 同じ値のoptionは、位置で区別する
+        ("<select name=s><option value=x>甲<option value=x selected>乙</select>", (1,), [("s", "x")]),
+        ("<select name=s><option selected>1<option selected>2</select>", (1,), [("s", "2")]),
+    ],
+)
+def test_select_selection(select, selected_options, data):
+    _, form = form_of(f"<form>{select}</form>")
+    [field] = form.fields
+    assert field.selected_options == selected_options
+    assert form_data(form) == data
+
+
+def test_select_label_follows_position():
+    _, form = form_of("<form><select name=s><option value=x>甲<option value=x selected>乙</select></form>")
+    assert format_field_text(form.fields[0], 1) == "[F1]s: 乙"
+
+
+def test_select_overrides_by_position_and_value():
+    _, form = form_of(
+        "<form><select name=s><option value=x>甲<option value=x>乙<option disabled>z"
+        "<option>w</select></form>"
+    )
+    [field] = form.fields
+    assert format_field_text(field, 1) == "[F1]s: 甲"
+    assert format_field_text(field, 1, value=1) == "[F1]s: 乙"
+    assert form_data(form, {0: 1}) == [("s", "x")]
+    assert form_data(form, {0: 2}) == []  # disabledな位置は送らない
+    assert form_data(form, {0: "w"}) == [("s", "w")]
+    assert form_data(form, {0: "none"}) == []
+    assert form_data(form, {0: (3,)}) == [("s", "w")]
+
+
+def test_select_multiple_overrides():
+    _, form = form_of(
+        "<form><select name=m multiple><option selected>a<option disabled selected>b"
+        "<option>c</select></form>"
+    )
+    assert form.fields[0].selected_options == (0, 1)
+    assert form_data(form) == [("m", "a")]
+    assert form_data(form, {0: (2, 0)}) == [("m", "a"), ("m", "c")]
+    assert form_data(form, {0: ("c", "b")}) == [("m", "c")]
+
+
+def test_submitter_formaction_and_formmethod():
+    html = (
+        '<form action="/a"><input name=q value=1>'
+        '<button name=b value=x formaction="/b" formmethod=post formenctype="text/plain">B</button>'
+        '<input type=submit formmethod=dialog><input type=submit formaction="javascript:x()">'
+        "</form>"
+    )
+    _, form = form_of(html)
+    b, plain, js = form.fields[1:]
+    assert (b.submit_action, b.submit_method, b.submit_enctype) == (
+        "https://example.com/b", "post", "text/plain",
+    )  # fmt: skip
+    assert (plain.submit_action, plain.submit_method) == (None, "get")
+    assert js.submit_action == ""
+    assert build_form_request(BASE, form, submitter=1) == (
+        "https://example.com/b", "POST", b"q=1&b=x",
+    )  # fmt: skip
+    assert build_form_request(BASE, form, submitter=2)[:2] == ("https://example.com/a?q=1", "GET")
+    assert build_form_request(BASE, form)[:2] == ("https://example.com/a?q=1", "GET")
+
+
+def test_invalid_formaction_is_not_sent_to_form_action():
+    # 正しくないformactionのボタンで、フォームの既定の送信先へ送ってしまわない
+    _, form = form_of('<form action="/a"><input type=submit formaction="javascript:x()"></form>')
+    with pytest.raises(InvalidURLError, match="formaction"):
+        build_form_request(BASE, form, submitter=0)
+
+
+def test_field_name_and_option_value_are_kept_raw():
+    html = '<form><select name="a&#10;b"><option value="x&#10;y">項目</option></select></form>'
+    _, form = form_of(html)
+    assert form.fields[0].name == "a\nb"
+    assert form.fields[0].options == (("x\ny", "項目"),)
+    assert format_field_text(form.fields[0], 1) == "[F1]a b: 項目"  # 表示は1行のまま
+    url, _, _ = build_form_request(BASE, form)
+    assert url.endswith("?a%0D%0Ab=x%0D%0Ay")
+
+
+def test_password_check_uses_submitter_method():
+    html = '<form action="/a"><input type=password name=p><button formmethod=post>B</button></form>'
+    _, form = form_of(html)
+    with pytest.raises(InvalidURLError):
+        build_form_request(BASE, form)
+    assert build_form_request(BASE, form, {0: "s"}, submitter=1)[1:] == ("POST", b"p=s")
+
+
+def test_newlines_are_sent_as_crlf():
+    html = "<form method=post><textarea name=t>\n1\n2\r3\r\n4\t5</textarea><input name=v></form>"
+    _, form = form_of(html)
+    assert form.fields[0].value == "1\n2\r3\r\n4\t5"  # 改行とタブはそのまま持つ
+    _, _, body = build_form_request(BASE, form, {1: "a\nb"})
+    assert body == b"t=1%0D%0A2%0D%0A3%0D%0A4%095&v=a%0D%0Ab"
+    url, _, _ = build_form_request(BASE, replace(form, method="get"), {1: "a\rb"})
+    assert url.endswith("?t=1%0D%0A2%0D%0A3%0D%0A4%095&v=a%0D%0Ab")
+
+
+def test_input_value_is_kept_raw():
+    html = '<form><input name=a value=" x&#10;y "><input type=submit value="a&#10;b"></form>'
+    _, form = form_of(html)
+    assert form.fields[0].value == " x\ny "
+    assert form.fields[1].value == "a\nb"
+    assert format_field_text(form.fields[0], 1) == "[F1]a:  x↵y "
+    assert format_field_text(form.fields[1], 2) == "[F2][ab]"
+
+
+def test_button_label_includes_image_alt():
+    _, form = form_of('<form><button><img src=a.png alt="検索"> する</button></form>')
+    assert form.fields[0].label == "検索 する"

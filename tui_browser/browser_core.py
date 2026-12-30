@@ -12,7 +12,16 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from html.parser import HTMLParser
 from itertools import groupby
-from urllib.parse import quote, quote_plus, unquote, urldefrag, urljoin, urlsplit, urlunsplit
+from urllib.parse import (
+    quote,
+    quote_plus,
+    unquote,
+    urldefrag,
+    urlencode,
+    urljoin,
+    urlsplit,
+    urlunsplit,
+)
 
 # --- 文字の無害化 -----------------------------------------------------------
 
@@ -247,11 +256,13 @@ class Span:
     """同じ性質の文字の並び。linkはリンクの番号(1から)。
 
     imageは、文字が画像の代わりであるときの、その画像のURL。
+    formは、文字がフォームの欄であるときの、そのビューでの欄の番号(1から)。
     """
 
     text: str
     link: int | None = None
     image: str | None = None
+    form: int | None = None
 
 
 @dataclass(frozen=True)
@@ -326,11 +337,48 @@ class Block:
 
 
 @dataclass(frozen=True)
+class FormField:
+    """フォームの欄(input、textarea、select、button)。"""
+
+    name: str = ""
+    type: str = "text"
+    value: str = ""
+    checked: bool = False  # checkboxとradioだけで意味を持つ
+    options: tuple[tuple[str, str], ...] = ()  # selectの(値, 表示ラベル)
+    disabled: bool = False
+    multiple: bool = False  # selectだけで意味を持つ
+    label: str = ""  # 表示用。buttonの中身や、submitなどのvalue
+    selected: tuple[str, ...] = ()  # selectで、選択中のoptionの値
+    disabled_options: tuple[int, ...] = ()  # selectで、disabledなoptionの位置
+    selected_options: tuple[int, ...] = ()  # selectで、選択中のoptionの位置
+    # submitの欄のformaction(絶対URL。指定なしはNone、解決できなければ空文字)、
+    # formmethod、formenctype
+    submit_action: str | None = None
+    submit_method: str = ""  # "get"か"post"か、指定なしの""
+    submit_enctype: str = ""
+    # 元のHTMLの要素(_Nodeのid())。本文とページ全体で同じ欄を対応付けるのに使う。
+    # 直接組み立てたときは0
+    node: int = field(default=0, compare=False)
+
+
+@dataclass(frozen=True)
+class Form:
+    """<form>。actionは絶対URLで、解決できなければ空文字(送信時にエラーにする)。"""
+
+    action: str
+    method: str = "get"  # "get"か"post"
+    enctype: str = "application/x-www-form-urlencoded"
+    fields: tuple[FormField, ...] = ()
+    incomplete: bool = False  # 欄やoptionが多すぎて、一部を読み捨てた
+    node: int = field(default=0, compare=False)  # 元のHTMLのform要素(_Nodeのid())。直接組み立てたときは0
+
+
+@dataclass(frozen=True)
 class Page:
     """表示する内容。文字列はすべて無害化済み。
 
     全体を表すPageは、本文だけを取り出したPageをmainに持つ。
-    リンクの番号は、それぞれのPageの中で1から付く。
+    リンクと欄の番号は、それぞれのPageの中で1から付く。
     """
 
     url: str
@@ -340,6 +388,22 @@ class Page:
     # idから、その位置にあるブロックの番号(0から)を引く
     anchors: Mapping[str, int] = field(default_factory=dict, hash=False)
     main: Page | None = None  # 本文が見つからなければNone
+    forms: tuple[Form, ...] = ()
+    # formsと並行に、そのformの、ページ全体のformsの中での位置
+    form_ids: tuple[int, ...] = ()
+    # 欄の番号(1から)の順に、(formの位置, 欄の位置)。hiddenの欄には番号がない
+    field_locations: tuple[tuple[int, int], ...] = ()
+
+    def form_location(self, number: int) -> tuple[int, int] | None:
+        """欄の番号(1から)に対応する、(formの位置, 欄の位置)。"""
+        if 1 <= number <= len(self.field_locations):
+            return self.field_locations[number - 1]
+        return None
+
+    def form_field_key(self, form_index: int, field_index: int) -> tuple[int, int]:
+        """表示の範囲が変わっても同じ欄を指す、(ページ全体でのformの位置, 欄の位置)。"""
+        form_id = self.form_ids[form_index] if form_index < len(self.form_ids) else form_index
+        return (form_id, field_index)
 
     def link_url(self, number: int) -> str | None:
         """リンクの番号(1から)に対応するURL。"""
@@ -352,6 +416,172 @@ class Page:
                 return self.anchors[name]
         # HTMLの決まりで、#topはページの先頭を指す
         return 0 if fragment.lower() == "top" and self.blocks else None
+
+
+# --- フォーム ---------------------------------------------------------------
+
+_MASK = "●"
+_EMPTY_VALUE = "____"
+_SUBMIT_TYPES = frozenset({"submit", "image"})
+_NEVER_SENT_TYPES = frozenset({"reset", "button", "file"})
+_BUTTON_TYPES = frozenset({"submit", "reset", "button"})
+
+# 欄の値の上書き。テキスト系とtextareaはstr、checkboxとradioはbool(checkedの上書き)。
+# selectは、optionの位置(int)か値(str)、またはその並び(tuple)
+FieldValue = str | bool | int | tuple[str, ...] | tuple[int, ...]
+
+
+def format_field_text(
+    field: FormField,
+    number: int,
+    value: FieldValue | None = None,
+    checked: bool | None = None,
+) -> str:
+    """欄の表示文字列。parse時と、編集後の再表示で同じ書式にそろえる。
+
+    valueとcheckedがNoneなら、欄の既定値を使う。
+    """
+    tag = f"[F{number}]"
+    kind = field.type
+    name = field.name or kind
+    if kind == "hidden":
+        return ""
+    if kind in _SUBMIT_TYPES:
+        text = f"{tag}[{_one_line(field.label or field.value) or '送信'}]"
+    elif kind in _NEVER_SENT_TYPES and kind != "file":
+        text = f"{tag}[{_one_line(field.label or field.value) or kind}]"
+    elif kind == "file":
+        text = f"{tag}{name}: (ファイルは未対応)"
+    elif kind in ("checkbox", "radio"):
+        on = field.checked if checked is None else checked
+        if kind == "checkbox":
+            text = f"{tag}[{'x' if on else ' '}] {name}"
+        else:
+            text = f"{tag}({'●' if on else '○'}) {name}"
+    elif kind == "select":
+        text = f"{tag}{name}: {_select_label(field, value)}"
+    else:
+        text = value if isinstance(value, str) else field.value
+        if kind == "password":
+            text = _MASK * len(text)
+        # textareaの改行で、表のセルなどの1行の表示が崩れないようにする
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "↵")
+        text = f"{tag}{name}: {text or _EMPTY_VALUE}"
+    # 欄名などは生の値なので、改行で1行の表示が崩れないようにする
+    return remove_control_chars(text).replace("\n", " ")
+
+
+def _select_label(field: FormField, value: FieldValue | None) -> str:
+    """selectの、選択中の(送信される)optionの表示ラベル。"""
+    labels = [field.options[index][1] for index in _chosen_options(field, value)]
+    return ",".join(labels) or _EMPTY_VALUE
+
+
+def _chosen_options(field: FormField, override: FieldValue | None) -> list[int]:
+    """selectで選択中の、disabledでないoptionの位置。文書の順に並べる。"""
+    options = field.options
+    enabled = [i for i in range(len(options)) if i not in field.disabled_options]
+    if isinstance(override, bool):  # boolはintの一種なので、先に除く
+        override = None
+    if isinstance(override, int):
+        chosen = [override] if override in enabled else []
+    elif isinstance(override, str):
+        chosen = next(([i] for i in enabled if options[i][0] == override), [])
+    elif isinstance(override, tuple):
+        positions = {i for i in override if isinstance(i, int) and not isinstance(i, bool)}
+        values = {item for item in override if isinstance(item, str)}
+        chosen = [i for i in enabled if i in positions or options[i][0] in values]
+    elif field.selected_options:
+        chosen = [i for i in enabled if i in field.selected_options]
+    elif field.selected:
+        # FormFieldを直接組み立てたとき(位置を持たない)のための、値での照合
+        chosen = [i for i in enabled if options[i][0] in field.selected]
+    elif field.value:  # 未選択のselectのvalueは""なので、value=""のoptionと照合しない
+        chosen = next(([i] for i in enabled if options[i][0] == field.value), [])
+    else:
+        chosen = []
+    return chosen if field.multiple else chosen[:1]
+
+
+def form_data(
+    form: Form,
+    overrides: Mapping[int, FieldValue] | None = None,
+    submitter: int | None = None,
+) -> list[tuple[str, str]]:
+    """送信するデータ。HTMLの「成功するコントロール」の規則に従い、文書の順に並べる。
+
+    overridesは、formの中の欄の位置から、上書きする値への対応。
+    submitterは、押されたsubmitの欄の位置。
+    type=imageは、本来はname.xとname.yを送るが、簡略化してname=valueとして扱う。
+    """
+    overrides = overrides or {}
+    data: list[tuple[str, str]] = []
+    for index, field in enumerate(form.fields):
+        if field.disabled or not field.name or field.type in _NEVER_SENT_TYPES:
+            continue
+        if field.type in _SUBMIT_TYPES:
+            if index == submitter:
+                data.append((field.name, field.value))
+        elif field.type in ("checkbox", "radio"):
+            if bool(overrides.get(index, field.checked)):
+                data.append((field.name, field.value))
+        elif field.type == "select":
+            data += [(field.name, value) for value in _selected_values(field, overrides.get(index))]
+        else:
+            value = overrides.get(index, field.value)
+            data.append((field.name, value if isinstance(value, str) else field.value))
+    return data
+
+
+def _selected_values(field: FormField, override: FieldValue | None) -> list[str]:
+    """selectで送る値。disabledなoptionは送らない。"""
+    return [field.options[index][0] for index in _chosen_options(field, override)]
+
+
+def _crlf(text: str) -> str:
+    """送信する文字列の改行を、HTMLの決まりどおりCRLFにそろえる。"""
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+
+
+def build_form_request(
+    page_url: str,
+    form: Form,
+    overrides: Mapping[int, FieldValue] | None = None,
+    submitter: int | None = None,
+) -> tuple[str, str, bytes | None]:
+    """フォームの送信に使う(URL, メソッド(大文字), body)を作る。
+
+    GETは、actionのクエリをフォームのデータで置き換える。POSTは、
+    enctypeによらずapplication/x-www-form-urlencodedとして送る。
+    押されたsubmitにformactionやformmethodがあれば、それを使う。
+    """
+    action, method = form.action, form.method
+    if submitter is not None and 0 <= submitter < len(form.fields):
+        button = form.fields[submitter]
+        if button.type in _SUBMIT_TYPES:
+            if button.submit_action == "":
+                # formactionの指定が正しくない。既定の送信先には送らない
+                raise InvalidURLError("フォームの送信先(formaction)が正しくありません")
+            if button.submit_action is not None:
+                action = button.submit_action
+            method = button.submit_method or method
+    if not action:
+        raise InvalidURLError("フォームの送信先(action)が正しくありません")
+    action = urldefrag(resolve_link(page_url, action)).url
+    has_password = any(
+        field.type == "password" and field.name and not field.disabled for field in form.fields
+    )
+    if has_password and method != "post":
+        # パスワードが送信先のURLに入り、履歴やサーバーの記録に残ってしまう
+        raise InvalidURLError("パスワードを含むフォームはGETでは送信できません")
+    if has_password and urlsplit(page_url).scheme == "https" and urlsplit(action).scheme == "http":
+        raise InvalidURLError("パスワードを含むフォームは、暗号化されない送信先(http)には送信できません")
+    data = [(_crlf(name), _crlf(value)) for name, value in form_data(form, overrides, submitter)]
+    query = urlencode(data, quote_via=quote_plus, errors="replace")
+    if method == "post":
+        return normalize_url(action), "POST", query.encode("utf-8")
+    parts = urlsplit(action)
+    return normalize_url(urlunsplit(parts._replace(query=query, fragment=""))), "GET", None
 
 
 # --- 文字コード -------------------------------------------------------------
@@ -430,9 +660,14 @@ _NON_CONTENT_TAGS = frozenset({"nav", "header", "footer", "aside"})
 _CELL_BOUNDARY = _CELL_TAGS | {"caption", "table"}
 
 _USED_ATTRS = frozenset({
-    "alt", "aria-label", "colspan", "data-src", "href", "id", "name", "role",
-    "rowspan", "src", "start", "title", "value",
+    "action", "alt", "aria-label", "checked", "colspan", "data-src", "disabled",
+    "enctype", "formaction", "formenctype", "formmethod", "href", "id", "method",
+    "multiple", "name", "placeholder", "role", "rowspan", "selected", "size", "src",
+    "start", "title", "type", "value",
 })  # fmt: skip
+_CONTROL_TAGS = frozenset({"input", "textarea", "select", "button"})
+# 悪意のあるHTMLで、欄が際限なく増えるのを防ぐ
+_MAX_FORM_FIELDS = 500
 # 入れ子の上限。壊れたHTMLや悪意のあるHTMLで、再帰が深くなりすぎるのを防ぐ
 _MAX_DEPTH = 200
 # 巨大なcolspanやrowspanで、処理が終わらなくなるのを防ぐ
@@ -456,17 +691,157 @@ def parse_html(html: str, url: str) -> Page:
 
     main = None
     for nodes in _main_candidates(tree.root):
-        builder = _PageBuilder(tree.base_url, content_only=True)
+        builder = _PageBuilder(tree.base_url, content_only=True, page_url=url)
+        contexts = _region_contexts(tree.root, nodes)
         for node in nodes:
-            builder.visit_region(node)
+            builder.visit_region(node, *contexts.get(id(node), (None, False)))
         candidate = builder.build(url, title)
         if candidate.blocks:
             main = candidate
             break
 
-    builder = _PageBuilder(tree.base_url, content_only=False)
+    builder = _PageBuilder(tree.base_url, content_only=False, page_url=url)
     builder.visit_region(tree.root)
-    return replace(builder.build(url, title), main=main)
+    page = builder.build(url, title)
+    if main is not None:
+        main = _settle_radios(_link_forms(main, page))
+    return replace(_settle_radios(page), main=main)
+
+
+def _link_forms(main: Page, page: Page) -> Page:
+    """本文の各formを、ページ全体の同じformに差し替える。
+
+    本文の範囲の外にある欄(hiddenのトークンなど)も送信するため。
+    対応は元のHTMLの要素の同一性で決める。要素が分からない(直接組み立てた)ときは、
+    文書の順に、actionとmethodが同じで、本文の欄の並びを順に含むformを選ぶ。
+    """
+    used: set[int] = set()
+    forms: list[Form] = []
+    form_ids: list[int] = []
+    field_maps: list[list[int] | None] = []
+    for index, form in enumerate(main.forms):
+        chosen, mapping = None, None
+        if form.node:
+            # 本文の範囲が飛び飛びだと、同じformが本文に2回現れることがあるので、usedは見ない
+            chosen = next((i for i, whole in enumerate(page.forms) if whole.node == form.node), None)
+            if chosen is not None:
+                mapping = _node_map(form.fields, page.forms[chosen].fields)
+        else:
+            candidates = [
+                i
+                for i, whole in enumerate(page.forms)
+                if i not in used and (whole.action, whole.method) == (form.action, form.method)
+            ]
+            for i in candidates:
+                mapping = _field_map(form.fields, page.forms[i].fields, ordered=True)
+                if mapping is not None:
+                    chosen = i
+                    break
+            if chosen is None and candidates:
+                chosen = candidates[0]
+                mapping = _field_map(form.fields, page.forms[chosen].fields, ordered=False)
+        if chosen is None or mapping is None:
+            # 対応するformが分からない。欄が欠けているかもしれないので送信させない。
+            # 番号は、ページ全体のformと重ならないものにする
+            forms.append(replace(form, incomplete=True))
+            form_ids.append(len(page.forms) + index)
+            field_maps.append(None)
+            continue
+        used.add(chosen)
+        forms.append(page.forms[chosen])
+        form_ids.append(chosen)
+        field_maps.append(mapping)
+    locations = tuple(
+        (form_index, field_index if (fields := field_maps[form_index]) is None else fields[field_index])
+        for form_index, field_index in main.field_locations
+    )
+    return replace(main, forms=tuple(forms), form_ids=tuple(form_ids), field_locations=locations)
+
+
+def _node_map(fields: tuple[FormField, ...], whole: tuple[FormField, ...]) -> list[int] | None:
+    """fieldsの各欄の、wholeの中で同じ要素から作られた欄の位置。見つからない欄があればNone。
+
+    要素が分からない欄があれば、従来どおり値の並びで対応付ける。
+    """
+    if not all(field.node for field in fields):
+        return _field_map(fields, whole, ordered=True) or _field_map(fields, whole, ordered=False)
+    positions = {field.node: i for i, field in enumerate(whole) if field.node}
+    if any(field.node not in positions for field in fields):
+        return None
+    return [positions[field.node] for field in fields]
+
+
+def _field_map(
+    fields: tuple[FormField, ...], whole: tuple[FormField, ...], *, ordered: bool
+) -> list[int] | None:
+    """fieldsの各欄の、wholeの中での位置。見つからない欄があればNone。
+
+    orderedなら、fieldsがwholeの部分列であるときだけ対応を返す。
+    """
+    mapping: list[int] = []
+    start = 0
+    for field in fields:
+        found = next(
+            (
+                i
+                for i in range(start, len(whole))
+                if whole[i] == field and (ordered or i not in mapping)
+            ),
+            None,
+        )
+        if found is None:
+            return None
+        mapping.append(found)
+        if ordered:
+            start = found + 1
+    return mapping
+
+
+def _settle_radios(page: Page) -> Page:
+    """同じnameのradioが複数checkedなら、最後のものだけをcheckedにする。表示も合わせる。"""
+    forms = tuple(_exclusive_radios(form) for form in page.forms)
+    if all(new is old for new, old in zip(forms, page.forms)):
+        return page
+    texts = {}
+    for number, (form_index, field_index) in enumerate(page.field_locations, 1):
+        field = forms[form_index].fields[field_index]
+        if field is not page.forms[form_index].fields[field_index]:
+            texts[number] = format_field_text(field, number)
+    blocks = tuple(_replace_field_texts(block, texts) for block in page.blocks)
+    return replace(page, forms=forms, blocks=blocks)
+
+
+def _exclusive_radios(form: Form) -> Form:
+    last = {
+        field.name: i
+        for i, field in enumerate(form.fields)
+        if field.type == "radio" and field.checked
+    }
+    fields = tuple(
+        replace(field, checked=False)
+        if field.type == "radio" and field.checked and field.name and last[field.name] != i
+        else field
+        for i, field in enumerate(form.fields)
+    )
+    if all(new is old for new, old in zip(fields, form.fields)):
+        return form
+    return replace(form, fields=fields)
+
+
+def _replace_field_texts(block: Block, texts: Mapping[int, str]) -> Block:
+    """欄の番号から表示文字列への対応で、ブロックの中の欄の文字を置き換える。"""
+
+    def spans_of(spans: tuple[Span, ...]) -> tuple[Span, ...]:
+        return tuple(
+            replace(span, text=texts[span.form]) if span.form in texts else span for span in spans
+        )
+
+    if block.table is None:
+        return replace(block, spans=spans_of(block.spans))
+    rows = tuple(
+        tuple(replace(cell, spans=spans_of(cell.spans)) for cell in row) for row in block.table.rows
+    )
+    return replace(block, table=replace(block.table, rows=rows))
 
 
 def parse_plain_text(text: str, url: str) -> Page:
@@ -535,6 +910,10 @@ class _TreeBuilder(HTMLParser):
             return
         if tag == "base":
             self._set_base(values)
+            return
+        if tag == "form" and any(node.tag == "form" for node in self._stack):
+            # HTMLの決まりで、formの中のformの開始タグは無視する。
+            # 続く最初の</form>で、外側のformが閉じる
             return
         if tag == "a":
             self._stack[-1].children.append(_Node(tag, values))
@@ -654,6 +1033,38 @@ def _descendants(root: _Node, skip: Collection[str] = ()) -> Iterator[_Node]:
         stack.extend(child for child in reversed(list(node.nodes())) if child.tag not in skip)
 
 
+def _region_contexts(root: _Node, targets: list[_Node]) -> dict[int, tuple[_Node | None, bool]]:
+    """id(targetsの要素)から、(それを囲む<form>, disabledなfieldsetの中か)への対応。
+
+    ASP.NETのページなどでは、ページ全体が1つの<form>で囲まれているため、
+    本文だけを表示するときも、その<form>の欄として扱う。
+    """
+    wanted = {id(node) for node in targets}
+    found: dict[int, tuple[_Node | None, bool]] = {}
+    stack: list[tuple[_Node, _Node | None, bool]] = [(root, None, False)]
+    while stack and len(found) < len(wanted):
+        node, form, disabled = stack.pop()
+        if id(node) in wanted:
+            found[id(node)] = (form, disabled)
+        if node.tag == "form":
+            form = node
+        children = list(node.nodes())
+        legend = _fieldset_legend(node, children)
+        for child in children:
+            stack.append((child, form, disabled or (legend is not False and child is not legend)))
+    return found
+
+
+def _fieldset_legend(node: _Node, children: list[_Node]) -> _Node | None | bool:
+    """disabledなfieldsetなら、その最初の<legend>(なければNone)。そうでなければFalse。
+
+    HTMLの決まりで、disabledなfieldsetの中の欄は、最初のlegendの中を除いてdisabledになる。
+    """
+    if node.tag != "fieldset" or "disabled" not in node.attrs:
+        return False
+    return next((child for child in children if child.tag == "legend"), None)
+
+
 def _main_candidates(root: _Node) -> Iterator[list[_Node]]:
     """本文の候補を、優先する順に返す。中身のない候補は呼び出し側で飛ばす。"""
     for node in _descendants(root):
@@ -679,13 +1090,21 @@ def _main_candidates(root: _Node) -> Iterator[list[_Node]]:
 class _PageBuilder:
     """木をたどって、ブロックとリンクの列を作る。"""
 
-    def __init__(self, base_url: str, *, content_only: bool) -> None:
+    def __init__(self, base_url: str, *, content_only: bool, page_url: str | None = None) -> None:
         self._base_url = base_url
+        self._page_url = page_url or base_url
         self._content_only = content_only
 
         self._blocks: list[Block] = []
         self._spans: list[Span] = []
         self._links: list[str] = []
+        self._forms: list[Form] = []
+        self._form_node: _Node | None = None  # たどっている<form>
+        self._form_fields: list[FormField] | None = None  # <form>の中をたどっている間の欄
+        self._form_incomplete = False  # たどっている<form>の欄を、読み捨てたか
+        self._fieldset_disabled = False  # disabledなfieldsetの中をたどっているか
+        self._field_locations: list[tuple[int, int]] = []
+        self._field_count = 0  # hiddenも含めた、欄の総数
         self._anchors: dict[str, int] = {}
         self._pending_anchors: list[str] = []
 
@@ -703,17 +1122,28 @@ class _PageBuilder:
         self._link_number: int | None = None
         self._image: str | None = None  # 画像の代わりの文字を追加している間の、画像のURL
 
-    def visit_region(self, node: _Node) -> None:
-        """表示する範囲の根をたどる。根が除外対象のタグでも、中身を使う。"""
+    def visit_region(self, node: _Node, form: _Node | None = None, disabled: bool = False) -> None:
+        """表示する範囲の根をたどる。根が除外対象のタグでも、中身を使う。
+
+        formは、範囲を外から囲む<form>。範囲の中の欄は、そのformに属する。
+        disabledは、範囲がdisabledなfieldsetの中にあるか。
+        """
+        if form is not self._form_node:
+            self._close_form()
+            if form is not None:
+                self._open_form(form)
+        self._fieldset_disabled = disabled
         if node.tag in _NON_CONTENT_TAGS or node.tag == "body":
             self._add_anchor(node)
             self._visit_children(node)
         else:
             self._visit(node)
+        self._fieldset_disabled = False
         self._end_link()
         self._flush()
 
     def build(self, url: str, title: str) -> Page:
+        self._close_form()
         if self._blocks:
             for name in self._pending_anchors:
                 self._anchors.setdefault(name, len(self._blocks) - 1)
@@ -723,6 +1153,9 @@ class _PageBuilder:
             blocks=tuple(self._blocks),
             links=tuple(self._links),
             anchors=self._anchors,
+            forms=tuple(self._forms),
+            form_ids=tuple(range(len(self._forms))),
+            field_locations=tuple(self._field_locations),
         )
 
     # 木をたどる
@@ -752,6 +1185,12 @@ class _PageBuilder:
                 self._start_link(node.attrs)
         elif tag == "/a":
             self._end_link()
+        elif tag == "form":
+            self._visit_form(node)
+        elif tag == "fieldset":
+            self._visit_fieldset(node)
+        elif tag in _CONTROL_TAGS and self._form_fields is not None:
+            self._add_control(node)  # フォームの外の制御要素は、従来どおり普通にたどる
         elif tag == "br":
             self._append(" " if self._in_cell else "\n")
         elif tag == "img":
@@ -824,6 +1263,80 @@ class _PageBuilder:
         self._item_pending = False
         if not nested:
             self._nest.pop()
+
+    # フォーム
+
+    def _visit_form(self, node: _Node) -> None:
+        if self._form_fields is not None:  # 木を作る段階で入れ子は除かれているが、念のため
+            self._visit_children(node)
+            return
+        self._open_form(node)
+        self._visit_children(node)
+        self._close_form()
+
+    def _visit_fieldset(self, node: _Node) -> None:
+        children = list(node.nodes())
+        legend = _fieldset_legend(node, children)
+        if legend is False:
+            self._visit_children(node)
+            return
+        outer = self._fieldset_disabled
+        for child in node.children:
+            if isinstance(child, str):
+                self._add_text(child)
+            else:
+                self._fieldset_disabled = outer or child is not legend
+                self._visit(child)
+        self._fieldset_disabled = outer
+
+    def _open_form(self, node: _Node) -> None:
+        self._form_node = node
+        self._form_fields = []
+        self._form_incomplete = False
+
+    def _close_form(self) -> None:
+        """たどっているformを確定する。"""
+        if self._form_node is None or self._form_fields is None:
+            return
+        attrs = self._form_node.attrs
+        self._forms.append(
+            Form(
+                action=self._form_action(attrs.get("action")),
+                method="post" if attrs.get("method", "").strip().lower() == "post" else "get",
+                enctype=attrs.get("enctype", "").strip().lower() or Form.enctype,
+                fields=tuple(self._form_fields),
+                incomplete=self._form_incomplete,
+                node=id(self._form_node),
+            )
+        )
+        self._form_node = None
+        self._form_fields = None
+
+    def _form_action(self, action: str | None) -> str:
+        """送信先の絶対URL。省略か空ならページのURL(#以降を除く)。解決できなければ空文字。"""
+        return _form_action(action, self._base_url, self._page_url)
+
+    def _add_control(self, node: _Node) -> None:
+        """フォームの欄を加える。hiddenでなければ、本文の中に表示する文字を置く。"""
+        if self._field_count >= _MAX_FORM_FIELDS:
+            self._form_incomplete = True
+            return
+        self._field_count += 1
+        fields = self._form_fields
+        field, truncated = _read_field(node, self._base_url, self._page_url)
+        if truncated:
+            self._form_incomplete = True
+        if self._fieldset_disabled:
+            field = replace(field, disabled=True)
+        fields.append(field)
+        if field.type == "hidden":
+            return
+        self._field_locations.append((len(self._forms), len(fields) - 1))
+        number = len(self._field_locations)
+        if self._spans and not self._spans[-1].text.endswith((" ", "\n")):
+            self._append(" ")  # 前の文字と欄がくっつかないようにする
+        self._spans.append(Span(format_field_text(field, number), form=number))
+        self._append(" ")  # 続く文字と欄がくっつかないようにする
 
     # 表
 
@@ -1033,6 +1546,152 @@ def _rows(table: _Node) -> Iterator[tuple[str, _Node]]:
                     yield child.tag, row
 
 
+_MAX_OPTIONS = 1000
+
+
+def _one_line(text: str) -> str:
+    return remove_control_chars(text).replace("\n", "")
+
+
+def _text_of(node: _Node, *, with_alt: bool = False) -> str:
+    """子孫の文字列を、文書の順につなげる。with_altなら、画像のaltも文字として含める。"""
+    parts = []
+    stack: list[_Node | str] = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            parts.append(item)
+        else:
+            if with_alt and item.tag == "img":
+                parts.append(item.attrs.get("alt", ""))
+            stack.extend(reversed(item.children))
+    return "".join(parts)
+
+
+def _form_action(action: str | None, base_url: str, page_url: str) -> str:
+    """送信先の絶対URL。省略か空ならページのURL(#以降を除く)。解決できなければ空文字。"""
+    try:
+        if action is None or not action.strip():
+            return normalize_url(urldefrag(page_url).url)
+        return resolve_link(base_url, action)
+    except InvalidURLError:
+        return ""
+
+
+def _read_field(node: _Node, base_url: str, page_url: str) -> tuple[FormField, bool]:
+    """input、textarea、select、buttonの要素を、フォームの欄にする。
+
+    optionが多すぎて読み捨てたときは、2つ目の値がTrueになる。
+    値は、送信するため生のまま持つ。表示はformat_field_textで無害化する。
+    """
+    field, truncated = _read_control(node, base_url, page_url)
+    return replace(field, node=id(node)), truncated
+
+
+def _read_control(node: _Node, base_url: str, page_url: str) -> tuple[FormField, bool]:
+    attrs = node.attrs
+    name = attrs.get("name", "")
+    disabled = "disabled" in attrs
+    if node.tag == "textarea":
+        text = _text_of(node)
+        # HTMLの決まりで、開始タグの直後の改行は1つだけ除く
+        for newline in ("\r\n", "\n", "\r"):
+            if text.startswith(newline):
+                text = text[len(newline) :]
+                break
+        return FormField(name, "textarea", text, disabled=disabled), False
+    if node.tag == "select":
+        return _read_select(node, name, disabled)
+
+    value = attrs.get("value", "")
+    kind = attrs.get("type", "").strip().lower()
+    if node.tag == "button":
+        kind = kind if kind in _BUTTON_TYPES else "submit"
+        label = _clean(_text_of(node, with_alt=True)).strip()
+    else:
+        kind = kind or "text"
+        label = ""
+        if kind in _BUTTON_TYPES:
+            label = _one_line(value)
+        elif kind == "image":
+            label = _one_line(attrs.get("alt", ""))
+    if kind in ("checkbox", "radio"):
+        field = FormField(
+            name,
+            kind,
+            value if "value" in attrs else "on",
+            checked="checked" in attrs,
+            disabled=disabled,
+        )
+        return field, False
+    field = FormField(name, kind, value, disabled=disabled, label=label)
+    if node.tag == "button" or kind in _SUBMIT_TYPES:
+        action = None
+        if "formaction" in attrs:
+            action = _form_action(attrs["formaction"], base_url, page_url)
+        method = ""
+        if "formmethod" in attrs:
+            # 正しくない値は、HTMLの決まりでGETとして扱う
+            method = "post" if attrs["formmethod"].strip().lower() == "post" else "get"
+        field = replace(
+            field,
+            submit_action=action,
+            submit_method=method,
+            submit_enctype=attrs.get("formenctype", "").strip().lower(),
+        )
+    return field, False
+
+
+def _read_select(node: _Node, name: str, disabled: bool) -> tuple[FormField, bool]:
+    options: list[tuple[str, str]] = []
+    selected: list[str] = []
+    selected_options: list[int] = []
+    disabled_options: list[int] = []
+    truncated = False
+    # (要素, disabledなoptgroupの中か)
+    stack: list[tuple[_Node, bool]] = [(node, False)]
+    while stack:
+        item, in_disabled_group = stack.pop()
+        if item.tag == "optgroup" and "disabled" in item.attrs:
+            in_disabled_group = True
+        stack.extend((child, in_disabled_group) for child in reversed(list(item.nodes())))
+        if item.tag != "option":
+            continue
+        if len(options) >= _MAX_OPTIONS:
+            truncated = True
+            continue
+        label = _clean(_text_of(item)).strip()
+        value = item.attrs["value"] if "value" in item.attrs else label
+        if "selected" in item.attrs:
+            selected.append(value)
+            selected_options.append(len(options))
+        if "disabled" in item.attrs or in_disabled_group:
+            disabled_options.append(len(options))
+        options.append((value, label))
+    multiple = "multiple" in node.attrs
+    if not multiple:
+        # 複数のoptionがselectedなら、最後のものが選ばれる。selectedがなければ最初の
+        # (disabledでない)option。ただし、一覧で表示するselect(size>1)では何も選ばれない
+        enabled = [i for i in range(len(options)) if i not in disabled_options]
+        if selected_options:
+            selected_options = selected_options[-1:]
+        elif enabled and _to_int(node.attrs.get("size"), 1) <= 1:
+            selected_options = enabled[:1]
+        selected = [options[i][0] for i in selected_options]
+    field = FormField(
+        name,
+        "select",
+        selected[0] if selected else "",
+        options=tuple(options),
+        disabled=disabled,
+        multiple=multiple,
+        selected=tuple(selected),
+        disabled_options=tuple(disabled_options),
+        selected_options=tuple(selected_options),
+    )
+    return field, truncated
+
+
 def _to_int(text: str | None, default: int) -> int:
     match = _INTEGER.match(text or "")
     return int(match.group(1)) if match else default
@@ -1045,8 +1704,10 @@ def _clean(text: str) -> str:
 def _trim(spans: list[Span], chars: str) -> list[Span]:
     """同じリンクの続きをまとめ、両端のcharsを取り除く。画像は1つずつ残す。"""
     merged: list[Span] = []
-    for (link, is_image), group in groupby(spans, key=lambda s: (s.link, s.image is not None)):
-        if is_image:
+    for (link, is_single), group in groupby(
+        spans, key=lambda s: (s.link, s.image is not None or s.form is not None)
+    ):
+        if is_single:  # 画像と欄は、1つずつ残す
             merged += group
         else:
             merged.append(Span("".join(span.text for span in group), link))
