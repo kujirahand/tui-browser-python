@@ -4,7 +4,6 @@
 
 `ktb`は、ターミナルの中で動く小さなWebブラウザです。ページを読み、リンクをたどれます。
 Pythonが動作する環境(Windows、macOS、Linux)で動くように作っています。
-
 実際に開いたページのスクリーンショットは[ギャラリー](docs/gallery.md)で見られます。
 
 - このプロジェクトの**後継のGo言語バージョン**は、[こちら](https://github.com/kujirahand/kt-browser/)です。
