@@ -7,8 +7,9 @@ Pythonが動作する環境(Windows、macOS、Linux)で動くように作って�
 
 実際に開いたページのスクリーンショットは[ギャラリー](docs/gallery.md)で見られます。
 
-> 書籍掲載時のバージョンは、[こちら](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1)から確認できます。
-> TUIではなくGUIの自作ブラウザは、[アサガオ](https://github.com/kujirahand/asagao-browser)にあります。
+- **AI API書籍掲載**のバージョンは、[こちら](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1)から確認できます。
+- このプロジェクトの後継のGo言語バージョンは、[こちら](https://github.com/kujirahand/kt-browser/)です。
+- TUIではなくGUIの自作ブラウザは、[アサガオ](https://github.com/kujirahand/asagao-browser)にあります。
 
 ## 起動
 
