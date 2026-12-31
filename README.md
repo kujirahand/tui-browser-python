@@ -7,8 +7,8 @@ It is built to run anywhere Python runs (Windows, macOS, Linux).
 
 Screenshots of pages actually opened in ktb are available in the [Gallery](docs/gallery.md).
 
-> The version featured in the book is available [here](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1).
-> A homemade GUI browser (not a TUI) is available as [Asagao](https://github.com/kujirahand/asagao-browser).
+- The version featured in the book is available [here](https://github.com/kujirahand/tui-browser-python/tree/v0.0.1).
+- A homemade GUI browser (not a TUI) is available as [Asagao](https://github.com/kujirahand/asagao-browser).
 
 ## Launch
 
